@@ -1,0 +1,111 @@
+/// Szip, HDF5 filter 4: the lossless code of CCSDS 121.0, which stores small differences between
+/// neighbouring values in few bits.
+namespace hdf5
+
+/// Unpacks a chunk: a `u32` size, then one stream of bits. The stream has blocks of `block` values,
+/// each with its own code. Every `line` values, it starts again from a value stored in full.
+priv fn unpack_szip(d: [u8], p: [u64], limit: u64, at: u64) -> Vec<u8> fails { Error } {
+    if p.len() < 4 { fail Error.Corrupt { at } }
+    let (options, block, bits, line) = (p[0], p[1], p[2], p[3])
+    let total = uint(d, 0, 4)?
+    if total > limit || block == 0 || block > 32 || block % 2 != 0 || line == 0 || line > 4096 || bits == 0 || bits > 64 { fail Error.Corrupt { at } }
+    let width: u64 = if bits <= 8 { 1 } else if bits <= 16 { 2 } else if bits <= 32 { 4 } else { 8 }
+    // Values of 32 and 64 bits are split into bytes: all first bytes, then all second bytes, and so on.
+    let split = bits == 32 || bits == 64
+    if bits > 24 && !split { fail Error.Unsupported { feature: .Filter { id: SZIP } } }
+    let sample: u64 = if split { 8 } else { bits }
+    let room: u64 = if split { 1 } else { width }
+    if total % width != 0 { fail Error.Corrupt { at } }
+    let n = total / room
+    let (msb, near) = (options & 16 != 0, options & 32 != 0)
+    let out: Vec<u8> = Vec.filled(total, 0)
+    let r = BitReader { d: d[4..], at: 0, left: 8 }
+    let head: u64 = if sample <= 8 { 3 } else if sample <= 16 { 4 } else { 5 }
+    let top = (1u64 << sample) - 1
+    let blocks = div_up(line, block)
+    let values: [u64; 32] = [0u64; 32]
+    // Lines that aren't a whole number of blocks are padded in the stream.
+    let done: u64 = 0
+    while done < n {
+        let last: u64 = 0
+        let zeros: u64 = 0
+        let place: u64 = 0
+        for b in 0..blocks {
+            if done >= n { break }
+            let first: u64 = if near && b == 0 { 1 } else { 0 }
+            if zeros > 0 {
+                zeros -= 1
+                for i in 0..block { values[i] = 0 }
+            } else {
+                let id = take_number(mut r, head)?
+                if id == (1u64 << head) - 1 {
+                    for i in 0..block { values[i] = take_number(mut r, sample)? }
+                    // Raw values still have the differences in them, except for the first one.
+                } else if id == 0 {
+                    let pairs = take_bits(mut r, 1)? == 1
+                    if first == 1 { values[0] = take_number(mut r, sample)? }
+                    if pairs {
+                        let i = first
+                        // Each code stands for two values, by their sum and the second one.
+                        while i < block {
+                            let m = take_unary(mut r)?
+                            if m > 90 { fail Error.Corrupt { at } }
+                            let sum: u64 = 0
+                            while (sum + 1) * (sum + 2) / 2 <= m { sum += 1 }
+                            let second = m - sum * (sum + 1) / 2
+                            if i % 2 == 0 { values[i] = sum - second; i += 1 }
+                            values[i] = second
+                            i += 1
+                        }
+                    } else {
+                        let count = take_unary(mut r)? + 1
+                        // Five stands for the rest of the segment of 64 blocks.
+                        if count == 5 { count = std.num.min(64 - b % 64, blocks - b) } else if count > 5 { count -= 1 }
+                        if count > blocks - b { fail Error.Corrupt { at } }
+                        zeros = count - 1
+                        for i in first..block { values[i] = 0 }
+                    }
+                } else {
+                    let k = id - 1
+                    if first == 1 { values[0] = take_number(mut r, sample)? }
+                    for i in first..block { values[i] = take_unary(mut r)? }
+                    for i in first..block {
+                        if values[i] > top >> k { fail Error.Corrupt { at } }
+                        values[i] = (values[i] << k) | take_number(mut r, k)?
+                    }
+                }
+            }
+            for i in 0..block {
+                let v = values[i]
+                if v > top { fail Error.Corrupt { at } }
+                if near {
+                    if i == 0 && b == 0 { last = v } else {
+                        // Differences alternate in sign while both signs are possible.
+                        let half = std.num.min(last, top - last)
+                        last = if v <= 2 * half {
+                            if v % 2 == 0 { last + v / 2 } else { last - (v + 1) / 2 }
+                        } else if last <= top - last { v } else { top - v }
+                    }
+                    v = last
+                }
+                if place < line && done < n {
+                    put(mut out, done * room, room, msb, v)
+                    done += 1
+                }
+                place += 1
+            }
+        }
+    }
+    if !split { return out }
+    let joined: Vec<u8> = Vec.filled(total, 0)
+    let count = total / width
+    for b in 0..width { for i in 0..count { joined[width * i + b] = out[b * count + i] } }
+    joined
+}
+
+/// Counts the zeros before the next one.
+priv fn take_unary(mut r: BitReader) -> u64 fails { Error } {
+    let n: u64 = 0
+    while take_bits(mut r, 1)? == 0 { n += 1 }
+    n
+}

@@ -1,0 +1,175 @@
+/// Reads and writes HDF5 files.
+///
+/// [[File.parse]] borrows a file's bytes, which `std.sys.Fs.read` or `std.sys.Fs.mmap_ro_os` can
+/// supply, and only looks at the parts you ask for. [[Writer]] builds a new file in memory.
+///
+/// Everything a file says is checked before it is used, so a damaged file fails with an [[Error]]. A
+/// file made to do harm can still take much time and memory, so read files you don't trust in a
+/// process with limits on both.
+namespace hdf5
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The bytes have no HDF5 signature.
+    NotHdf5,
+    /// The file ends before something it refers to.
+    Truncated,
+    /// A structure near this offset doesn't match the specification, or fails its checksum.
+    Corrupt { at: u64 },
+    /// Nothing has this name, or it is another kind of object.
+    NotFound,
+    /// The path goes through a link into another file. [[File.resolve]] says which one.
+    External,
+    /// The path goes through too many soft links, which may form a loop, or through too many names.
+    LinkLoop,
+    /// The values can't be read as the type you asked for.
+    Mismatch,
+    /// A value doesn't fit in the type you asked for.
+    OutOfRange,
+    /// Something with this name is already there.
+    Exists,
+    /// The slice, shape or name you gave isn't possible.
+    Invalid,
+    /// The values need more memory than [[File.with_max_bytes]] allows, or something doesn't fit in the
+    /// file format, or virtual datasets that are built on each other need too much work.
+    TooLarge,
+    /// The file is fine, but this package can't read that part of it.
+    Unsupported { feature: Feature },
+}
+
+/// What this package doesn't handle.
+@derive(Eq, Show, Copy)
+pub enum Feature {
+    SuperblockVersion,
+    /// Offsets or lengths that aren't 8 bytes long.
+    OffsetSize,
+    HeaderVersion,
+    /// A message stored once in the file and shared by many objects.
+    SharedMessage,
+    /// A message from a newer version of the format, marked as essential.
+    UnknownMessage,
+    /// A group or attribute heap that is itself compressed.
+    FilteredHeap,
+    LayoutVersion,
+    /// A dataset whose values are in other files that aren't HDF5.
+    ExternalStorage,
+    /// A virtual dataset. [[File.read_virtual]] reads the common kinds.
+    VirtualDataset,
+    Datatype,
+    /// A compression method, by its registered number.
+    Filter { id: u64 },
+}
+
+/// An open HDF5 file. It borrows the file's bytes, and copying it is free.
+@derive(Copy)
+pub struct File {
+    priv bytes: [u8]
+    priv root: u64
+    priv max_bytes: u64
+}
+
+priv const SIGNATURE: [u8; 8] = b"\x89HDF\r\n\x1a\n"
+
+priv const DEFAULT_MAX_BYTES: u64 = 1u64 << 34
+
+/// The address that means "nowhere".
+priv const UNDEFINED: u64 = std.u64.MAX
+
+/// Opens the file whose bytes are `bytes`.
+pub fn File.parse(bytes: [u8]) -> File from { bytes } fails { Error } {
+    // The signature may follow a block of the user's own data, whose size is a power of two.
+    let at: u64 = 0
+    while !starts_with(bytes, at, SIGNATURE) {
+        at = if at == 0 { 512u64 } else { at * 2 }
+        if at >= bytes.len() { fail Error.NotHdf5 }
+    }
+    let d = bytes[at..]
+    let version = uint(d, 8, 1)?
+    if version > 3 { fail Error.Unsupported { feature: .SuperblockVersion } }
+    let sizes: u64 = if version >= 2 { 9 } else { 13 }
+    if uint(d, sizes, 1)? != 8 || uint(d, sizes + 1, 1)? != 8 { fail Error.Unsupported { feature: .OffsetSize } }
+    if version >= 2 { verify(d, 0, b"\x89HDF", 44)? }
+    let root = address(d, match version { 0 => 64u64, 1 => 68, _ => 36 })?
+    File { bytes: d, root, max_bytes: DEFAULT_MAX_BYTES }
+}
+
+/// Limits the size of the values that one read returns. The default is 16 GiB. The memory used can be
+/// several times the limit, most of all for many short texts. A small damaged file can claim to hold a
+/// huge dataset, so lower the limit for files you don't trust.
+pub fn File.with_max_bytes(f: File, max_bytes: u64) -> File from { f } { File { bytes: f.bytes, root: f.root, max_bytes } }
+
+priv fn starts_with(d: [u8], at: u64, sig: [u8]) -> bool {
+    at <= d.len() && sig.len() <= d.len() - at && d[at..at + sig.len()] == sig
+}
+
+priv fn expect(d: [u8], at: u64, sig: [u8]) fails { Error } {
+    if !starts_with(d, at, sig) { fail Error.Corrupt { at } }
+}
+
+priv fn span(d: [u8], at: u64, size: u64) -> [u8] from { d } fails { Error } {
+    if at > d.len() || size > d.len() - at { fail Error.Truncated }
+    d[at..at + size]
+}
+
+/// Reads an `n`-byte little-endian integer (`n <= 8`).
+priv fn uint(d: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    if at > d.len() || n > d.len() - at { fail Error.Truncated }
+    let v: u64 = 0
+    for i in 0..n { v = v | (d[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+/// Reads an address, which must be inside the file. Adding a small number to it can't overflow.
+priv fn address(d: [u8], at: u64) -> u64 fails { Error } {
+    let v = uint(d, at, 8)?
+    if v >= d.len() { fail Error.Truncated }
+    v
+}
+
+/// Reads an address that may be [[UNDEFINED]].
+priv fn maybe_address(d: [u8], at: u64) -> Option<u64> fails { Error } {
+    if uint(d, at, 8)? == UNDEFINED { return .None }
+    .Some(address(d, at)?)
+}
+
+priv fn plus(a: u64, b: u64) -> u64 fails { Error } {
+    if b > std.u64.MAX - a { fail Error.TooLarge }
+    a + b
+}
+
+priv fn times(a: u64, b: u64) -> u64 fails { Error } {
+    if a != 0 && b > std.u64.MAX / a { fail Error.TooLarge }
+    a * b
+}
+
+priv fn product(xs: [u64]) -> u64 fails { Error } {
+    // A zero anywhere makes the product zero, however large the rest is.
+    for x in xs { if x == 0 { return 0 } }
+    let n: u64 = 1
+    for x in xs { n = times(n, x)? }
+    n
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { a / b + (if a % b == 0 { 0u64 } else { 1u64 }) }
+
+/// The bytes needed to store numbers up to `max`.
+priv fn width_for(max: u64) -> u64 {
+    let n: u64 = 1
+    while n < 8 && max >> (8 * n) != 0 { n += 1 }
+    n
+}
+
+priv fn log2(v: u64) -> u64 {
+    let n: u64 = 0
+    while n < 63 && v >> (n + 1) != 0 { n += 1 }
+    n
+}
+
+/// The bytes of `d` before its first NUL, or all of them.
+priv fn until_nul(d: [u8]) -> [u8] from { d } { d[0..std.bytes.find_byte(d, 0, d.len(), 0)] }
+
+/// Rounds up to a multiple of 8.
+priv fn pad8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+/// Adds zeros until `out` has `size` bytes.
+priv fn pad_to(mut out: Vec<u8>, size: u64) { while out.len() < size { out.push(0) } }

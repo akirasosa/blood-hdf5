@@ -1,0 +1,799 @@
+/// Writing new files.
+///
+/// Files use the structures of HDF5 1.8, so the library reads them from that version on. Nothing in
+/// them depends on the time or the machine: the same calls always give the same bytes.
+namespace hdf5
+
+/// Builds a new HDF5 file in memory. Groups on the way to a new object are made as needed. Paths don't
+/// go through soft or external links, not even those made here.
+pub struct Writer {
+    /// The file so far: values, chunk indexes and texts. Object headers come at the end.
+    priv out: Vec<u8>
+    priv nodes: Vec<NewNode>
+}
+
+/// An object to be written. The first is the root group.
+priv struct NewNode {
+    is_group: bool
+    links: std.BTreeMap<str, NewLink>
+    /// The encoded messages of a dataset.
+    messages: Vec<u8>
+    attributes: std.BTreeSet<str>
+    /// The encoded attribute messages.
+    attribute_bytes: Vec<u8>
+}
+
+priv fn new_node(is_group: bool, move messages: Vec<u8>) -> NewNode {
+    NewNode { is_group, links: std.BTreeMap.new<str, NewLink>(), messages, attributes: std.BTreeSet.new<str>(), attribute_bytes: [] }
+}
+
+priv enum NewLink { Node(u64), Soft(str), External { file: str, path: str } }
+
+/// How a dataset is stored. The default is in one piece, without compression.
+pub struct Storage {
+    /// The shape of a chunk, which may only be larger than the dataset where that can grow. When it is
+    /// empty and an option needs chunks, a shape is picked. A single value can't have chunks.
+    pub chunk: Vec<u64> = []
+    /// Compresses chunks with gzip, at a level from 0 to 9.
+    pub gzip: Option<u8> = .None
+    /// Groups the first bytes of all values, then the second bytes, and so on, which often helps
+    /// compression.
+    pub shuffle: bool = false
+    /// Stores a checksum with each chunk.
+    pub fletcher32: bool = false
+    /// How far each dimension may grow later. `std.u64.MAX` is unlimited.
+    pub max_dims: Vec<u64> = []
+    /// The bytes of one element, for values that are added later but never written. Empty means zero.
+    /// `Array.from_values` can make them.
+    pub fill: Vec<u8> = []
+}
+
+priv const SUPERBLOCK_SIZE: u64 = 48
+
+/// The most bytes for a name, a link's target or an attribute's datatype. A message holds 65,535 bytes,
+/// and needs room for its other fields.
+priv const MAX_PART: u64 = 60_000
+
+/// The body of a link info or attribute info message that points to no heap and no index.
+priv const NO_HEAP: [u8; 18] = [0u8, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+
+/// The most chunks in one node of a chunk index. A file with a version 2 superblock can't choose
+/// another number.
+priv const NODE_CHUNKS: u64 = 64
+
+pub fn Writer.new() -> Writer {
+    Writer { out: Vec.filled(SUPERBLOCK_SIZE, 0), nodes: [new_node(true, [])] }
+}
+
+/// Makes a group, unless there already is one.
+pub fn Writer.group(mut w: Writer, path: str) fails { Error } { let _ = w.enter(names_in(path)?)? }
+
+/// Writes values of any type as a dataset. They can come from another file.
+///
+/// References only make sense in the file they come from, so types that hold one fail with `Mismatch`.
+pub fn Writer.write_array(mut w: Writer, path: str, a: Array, storage: Storage) fails { Error } {
+    w.check_new(path)?
+    let bytes = w.store_variable(a)?
+    w.add_dataset(path, a.datatype, a.dims, a.null, bytes, storage)?
+}
+
+/// Writes numbers as a dataset with the shape `dims`, which is `[]` for a single value.
+pub fn Writer.write<T: Element + std.Storable>(mut w: Writer, path: str, dims: [u64], values: [T]) fails { Error } {
+    w.write_with<T>(path, dims, values, Storage {})?
+}
+
+/// Like [[Writer.write]], with a choice of storage.
+pub fn Writer.write_with<T: Element + std.Storable>(mut w: Writer, path: str, dims: [u64], values: [T], storage: Storage) fails { Error } {
+    w.write_array(path, Array.from_values<T>(dims, values)?, storage)?
+}
+
+/// Writes text as a dataset. Each element can have any length.
+pub fn Writer.write_texts(mut w: Writer, path: str, dims: [u64], texts: [str]) fails { Error } {
+    w.write_array(path, Array.from_texts(dims, texts)?, Storage {})?
+}
+
+/// Attaches numbers to the object at `path`. Attributes are for small values: more than 64 KB fails
+/// with `TooLarge`.
+pub fn Writer.attribute<T: Element + std.Storable>(mut w: Writer, path: str, name: str, dims: [u64], values: [T]) fails { Error } {
+    w.attribute_array(path, name, Array.from_values<T>(dims, values)?)?
+}
+
+/// Attaches a single text to the object at `path`.
+pub fn Writer.attribute_text(mut w: Writer, path: str, name: str, text: str) fails { Error } {
+    w.attribute_array(path, name, Array.from_texts([], [text.clone()])?)?
+}
+
+/// Attaches values of any type to the object at `path`, with the limits of [[Writer.write_array]].
+pub fn Writer.attribute_array(mut w: Writer, path: str, name: str, a: Array) fails { Error } {
+    let bytes = w.store_variable(a)?
+    w.add_attribute(path, name, a.datatype, a.dims, a.null, bytes)?
+}
+
+/// Gives the object at `to` a second name.
+pub fn Writer.hard_link(mut w: Writer, path: str, to: str) fails { Error } {
+    let node = w.find(to)?
+    w.add_link(path, .Node(node))?
+}
+
+/// Adds a link to a path, which doesn't have to exist.
+pub fn Writer.soft_link(mut w: Writer, path: str, to: str) fails { Error } {
+    if to.is_empty() || to.contains("\0") { fail Error.Invalid }
+    w.add_link(path, .Soft(to.clone()))?
+}
+
+/// Adds a link to a path in another file, whose name is relative to this file's folder.
+pub fn Writer.external_link(mut w: Writer, path: str, file: str, to: str) fails { Error } {
+    if file.is_empty() || to.is_empty() || file.contains("\0") || to.contains("\0") { fail Error.Invalid }
+    w.add_link(path, .External { file: file.clone(), path: to.clone() })?
+}
+
+/// Splits a path, which must name something below the root group.
+priv fn names_in(path: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p.is_empty() { continue }
+        if p == "." || p.contains("\0") { fail Error.Invalid }
+        if p.len() > MAX_PART { fail Error.TooLarge }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Stores an array's values of variable length, and returns its elements with references to them.
+priv fn Writer.store_variable(mut w: Writer, a: Array) -> Vec<u8> fails { Error } {
+    let bytes = a.bytes.clone()
+    if a.datatype.is_variable() { w.scatter(a.datatype, mut bytes, 0, a.len(), a.datatype.size(), a.heap)? }
+    bytes
+}
+
+/// The reverse of [[Gatherer.gather]].
+priv fn Writer.scatter(mut w: Writer, t: Datatype, mut bytes: [u8], first: u64, n: u64, step: u64, heap: [Vec<u8>]) fails { Error } {
+    match t {
+        .VarText { .. } | .Sequence { .. } => {
+            let width: u64 = if t is .Sequence { of } { of.view().size() } else { 1 }
+            let values: Vec<Vec<u8>> = []
+            for i in 0..n {
+                let slot = std.bytes.load_u64_le(bytes, first + i * step + 4)
+                let value: Vec<u8> = if slot < heap.len() { heap[slot].clone() } else { [] }
+                if t is .Sequence { of } && of.view().is_variable() {
+                    let inner = of.view().to_owned()
+                    let count = value.len() / width
+                    w.scatter(inner, mut value, 0, count, width, heap)?
+                }
+                values.push(value)
+            }
+            let cells = w.store_values(values, width)?
+            for i in 0..n {
+                let at = first + i * step
+                let _ = std.slice.copy_bytes(mut bytes[at..at + 16], cells[16 * i..16 * i + 16])
+            }
+        }
+        .Array { of, dims } => {
+            if !of.view().is_variable() { return }
+            for i in 0..n { w.scatter(of.view(), mut bytes, first + i * step, product(dims)?, of.view().size(), heap)? }
+        }
+        .Compound { fields, .. } => { for f in fields { w.scatter(f.datatype, mut bytes, first + f.offset, n, step, heap)? } }
+        _ => (),
+    }
+}
+
+/// Finds the object at `path`, which must be made already.
+priv fn Writer.find(w: Writer, path: str) -> u64 fails { Error } {
+    let at: u64 = 0
+    for name in names_in(path)? {
+        match w.nodes[at].links.get_view(name) { .Some(.Node(next)) => { at = next }, _ => fail Error.NotFound }
+    }
+    at
+}
+
+/// Goes through the groups in `names`, making those that are missing.
+priv fn Writer.enter(mut w: Writer, names: [str]) -> u64 fails { Error } {
+    let at: u64 = 0
+    for name in names {
+        let next: Option<u64> = match w.nodes[at].links.get_view(name) { .Some(.Node(n)) => .Some(n), .Some(_) => fail Error.Exists, .None => .None }
+        if next is .Some(n) {
+            if !w.nodes[n].is_group { fail Error.Exists }
+            at = n
+            continue
+        }
+        let n = w.nodes.len()
+        w.nodes.push(new_node(true, []))
+        w.nodes[at].links.insert(name.clone(), .Node(n))
+        at = n
+    }
+    at
+}
+
+/// Checks that something can be made at `path`, before anything is stored for it.
+priv fn Writer.check_new(w: Writer, path: str) fails { Error } {
+    let names = names_in(path)?
+    if names.is_empty() { fail Error.Invalid }
+    let at: u64 = 0
+    for i in 0..names.len() {
+        let next: Option<u64> = match w.nodes[at].links.get_view(names[i]) { .Some(.Node(n)) => .Some(n), .Some(_) => fail Error.Exists, .None => .None }
+        let .Some(n) = next else { return }
+        if i + 1 == names.len() || !w.nodes[n].is_group { fail Error.Exists }
+        at = n
+    }
+}
+
+priv fn Writer.add_link(mut w: Writer, path: str, move link: NewLink) fails { Error } {
+    w.check_new(path)?
+    let names = names_in(path)?
+    let last = names.len() - 1
+    // One message holds a link, and at most 64 KB.
+    let target = match link { .Node(_) => 0u64, .Soft(to) => to.len(), .External { file, path } => file.len() + path.len() }
+    if names[last].len() + target > MAX_PART { fail Error.TooLarge }
+    let parent = w.enter(names.view_of()[0..last])?
+    w.nodes[parent].links.insert(names[last].clone(), link)
+}
+
+priv fn Writer.add_attribute(mut w: Writer, path: str, name: str, datatype: Datatype, dims: [u64], null: bool, bytes: [u8]) fails { Error } {
+    let node = w.find(path)?
+    if name.is_empty() || name.contains("\0") || !fits(datatype, dims, null, bytes)? { fail Error.Invalid }
+    if w.nodes[node].attributes.contains(name) { fail Error.Exists }
+    let (t, s): (Vec<u8>, Vec<u8>) = ([], [])
+    put_datatype(mut t, datatype)?
+    put_space(mut s, dims, [], null)
+    let m: Vec<u8> = [3, 0]
+    m.push_u16_le((name.len() + 1).to_u16())
+    m.push_u16_le(t.len().to_u16())
+    m.push_u16_le(s.len().to_u16())
+    // The name is UTF-8.
+    m.push(1)
+    m.push_bytes(std.bytes.of_str(name))
+    m.push(0)
+    m.push_bytes(t)
+    m.push_bytes(s)
+    m.push_bytes(bytes)
+    if name.len() > MAX_PART || t.len() > MAX_PART { fail Error.TooLarge }
+    put_message(mut w.nodes[node].attribute_bytes, ATTRIBUTE, 0, m)?
+    let _ = w.nodes[node].attributes.insert(name.clone())
+}
+
+priv fn Writer.add_dataset(mut w: Writer, path: str, datatype: Datatype, dims: [u64], null: bool, bytes: [u8], storage: Storage) fails { Error } {
+    let size = datatype.size()
+    if !fits(datatype, dims, null, bytes)? { fail Error.Invalid }
+    let max: [u64] = if storage.max_dims.is_empty() { dims } else { storage.max_dims.view_of() }
+    if max.len() != dims.len() { fail Error.Invalid }
+    let grows = false
+    for i in 0..dims.len() {
+        if max[i] < dims[i] { fail Error.Invalid }
+        if max[i] > dims[i] { grows = true }
+    }
+    let m: Vec<u8> = []
+    let part: Vec<u8> = []
+    put_space(mut part, dims, if grows { max } else { max[0..0] }, null)
+    put_message(mut m, DATASPACE, 0, part)?
+    part.clear()
+    put_datatype(mut part, datatype)?
+    put_message(mut m, DATATYPE, 1, part)?
+    let filtered = storage.gzip.is_some() || storage.shuffle || storage.fletcher32
+    let chunked = filtered || grows || !storage.chunk.is_empty()
+    // Zero where nothing was written, and written when space is allocated.
+    part.clear()
+    part.push_bytes([3u8, if chunked { 0x0bu8 } else { 0x0au8 }])
+    if !storage.fill.is_empty() {
+        if storage.fill.len() != size || datatype.is_variable() { fail Error.Invalid }
+        part[1] = part[1] | 32
+        part.push_u32_le(size.to_u32())
+        part.push_bytes(storage.fill)
+    }
+    put_message(mut m, FILL, 1, part)?
+    part.clear()
+    if chunked {
+        if dims.is_empty() { fail Error.Invalid }
+        let chunk = if storage.chunk.is_empty() { pick_chunk(dims, max, size) } else { storage.chunk.clone() }
+        if chunk.len() != dims.len() || chunk.contains(0) { fail Error.Invalid }
+        for i in 0..chunk.len() { if chunk[i] > max[i] && max[i] > 0 { fail Error.Invalid } }
+        if times(product(chunk)?, size)? > 0xffff_ffff { fail Error.TooLarge }
+        // Every chunk is stored whole, so mostly empty ones could take far more room than the values.
+        // The 256 bytes are for the chunk's entry in the index.
+        let whole = plus(times(product(chunk)?, size)?, 256)?
+        for i in 0..dims.len() { whole = times(whole, div_up(dims[i], chunk[i]))? }
+        if whole > plus(times(bytes.len(), 2)?, 1u64 << 32)? { fail Error.TooLarge }
+        if storage.gzip is .Some(level) && level > 9 { fail Error.Invalid }
+        if filtered {
+            put_filters(mut part, storage, size)
+            put_message(mut m, FILTERS, 1, part)?
+            part.clear()
+        }
+        let index = w.store_chunks(bytes, dims, chunk, size, storage)?
+        part.push_bytes([3u8, 2, (dims.len() + 1).to_u8()])
+        part.push_u64_le(index)
+        for n in chunk { part.push_u32_le(n.to_u32()) }
+        part.push_u32_le(size.to_u32())
+    } else {
+        let at = if bytes.is_empty() { UNDEFINED } else { w.append(bytes) }
+        part.push_bytes([3u8, 1])
+        part.push_u64_le(at)
+        part.push_u64_le(bytes.len())
+    }
+    put_message(mut m, LAYOUT, 0, part)?
+    let n = w.nodes.len()
+    w.add_link(path, .Node(n + w.missing_groups(path)?))?
+    w.nodes.push(new_node(false, m))
+}
+
+/// Whether `bytes` are exactly the elements of a shape.
+priv fn fits(t: Datatype, dims: [u64], null: bool, bytes: [u8]) -> bool fails { Error } {
+    if !t.is_valid() { return false }
+    if null { return dims.is_empty() && bytes.is_empty() }
+    dims.len() <= 32 && t.size() > 0 && times(product(dims)?, t.size())? == bytes.len()
+}
+
+/// How many groups [[Writer.add_link]] will make on the way to `path`.
+priv fn Writer.missing_groups(w: Writer, path: str) -> u64 fails { Error } {
+    let names = names_in(path)?
+    let at: u64 = 0
+    for i in 0..names.len() - 1 {
+        match w.nodes[at].links.get_view(names[i]) { .Some(.Node(n)) => { at = n }, _ => return names.len() - 1 - i }
+    }
+    0
+}
+
+/// Adds bytes to the file, at a multiple of 8.
+priv fn Writer.append(mut w: Writer, bytes: [u8]) -> u64 {
+    pad_to(mut w.out, pad8(w.out.len()))
+    let at = w.out.len()
+    w.out.push_bytes(bytes)
+    at
+}
+
+/// Halves the chunk's dimensions in turn until it is at most 1 MiB.
+priv fn pick_chunk(dims: [u64], max: [u64], size: u64) -> Vec<u64> {
+    let out = [if n == 0 { 1024u64 } else { n } for n in dims]
+    for i in 0..out.len() { if max[i] > 0 && out[i] > max[i] { out[i] = max[i] } }
+    let i: u64 = 0
+    loop {
+        let bytes = size
+        for n in out { bytes = bytes.saturating_mul(n) }
+        let single = true
+        for n in out { if n > 1 { single = false } }
+        if bytes <= 1 << 20 || single { return out }
+        out[i] = div_up(out[i], 2)
+        i = (i + 1) % out.len()
+    }
+}
+
+priv fn put_filters(mut out: Vec<u8>, storage: Storage, size: u64) {
+    let filters: Vec<(u64, Vec<u64>)> = []
+    if storage.shuffle { filters.push((SHUFFLE, [size])) }
+    if storage.gzip is .Some(level) { filters.push((DEFLATE, [level.to_u64()])) }
+    if storage.fletcher32 { filters.push((FLETCHER32, [])) }
+    out.push(2)
+    out.push(filters.len().to_u8())
+    for (id, params) in filters {
+        out.push_u16_le(id.to_u16())
+        // Shuffle and gzip may be skipped where they don't help. A checksum may not.
+        out.push_u16_le(if id == FLETCHER32 { 0u16 } else { 1u16 })
+        out.push_u16_le(params.len().to_u16())
+        for p in params { out.push_u32_le(p.to_u32()) }
+    }
+}
+
+/// Stores the values in chunks, and returns the address of their index.
+priv fn Writer.store_chunks(mut w: Writer, bytes: [u8], dims: [u64], chunk: [u64], size: u64, storage: Storage) -> u64 fails { Error } {
+    if bytes.is_empty() { return UNDEFINED }
+    let rank = dims.len()
+    let raw = product(chunk)? * size
+    let zeros: Vec<u64> = Vec.filled(rank, 0)
+    let counts = [div_up(dims[i], chunk[i]) for i in 0..rank]
+    let place: Vec<u64> = Vec.filled(rank, 0)
+    let entries: Vec<IndexEntry> = []
+    // The library doesn't fill the unused part of a chunk later, when the dataset grows into it.
+    let blank = filled(raw, storage.fill)
+    let values = blank.clone()
+    loop {
+        let origin = [place[i] * chunk[i] for i in 0..rank]
+        let n = [std.num.min(chunk[i], dims[i] - origin[i]) for i in 0..rank]
+        if n != chunk.to_vec() { let _ = std.slice.copy_bytes(mut values, blank) }
+        copy_box(bytes, dims, origin, mut values, chunk, zeros, n, size)
+        let packed = if storage.shuffle { shuffle(values, size) } else { values.clone() }
+        if storage.gzip is .Some(level) {
+            let next = std.compress.deflate.deflate_zlib_level(packed, level)
+            packed = next
+        }
+        if storage.fletcher32 { let sum = fletcher32(packed); packed.push_u32_le(sum) }
+        if packed.len() > 0xffff_ffff { fail Error.TooLarge }
+        let at = w.append(packed)
+        entries.push(IndexEntry { origin, size: packed.len(), at })
+        if !advance(mut place, counts) { break }
+    }
+    // Each level of the tree points to the nodes of the one below, until one node is enough.
+    let level: u64 = 0
+    loop {
+        let above: Vec<IndexEntry> = []
+        let nodes = div_up(entries.len(), NODE_CHUNKS)
+        pad_to(mut w.out, pad8(w.out.len()))
+        let first = w.out.len()
+        let key = 8 + 8 * (rank + 1)
+        let node_size = 24 + NODE_CHUNKS * 8 + (NODE_CHUNKS + 1) * key
+        for i in 0..nodes {
+            let from = i * NODE_CHUNKS
+            let to = std.num.min(from + NODE_CHUNKS, entries.len())
+            let start = w.out.len()
+            w.out.push_bytes(b"TREE")
+            w.out.push_bytes([1u8, level.to_u8()])
+            w.out.push_u16_le((to - from).to_u16())
+            w.out.push_u64_le(if i == 0 { UNDEFINED } else { start - node_size })
+            w.out.push_u64_le(if i + 1 == nodes { UNDEFINED } else { start + node_size })
+            for e in entries.view_of()[from..to] {
+                w.out.push_u32_le(e.size.to_u32())
+                w.out.push_u32_le(0)
+                for x in e.origin { w.out.push_u64_le(x) }
+                w.out.push_u64_le(0)
+                w.out.push_u64_le(e.at)
+            }
+            // The last key is just past the last chunk.
+            w.out.push_u64_le(0)
+            if to < entries.len() {
+                for x in entries[to].origin { w.out.push_u64_le(x) }
+                w.out.push_u64_le(0)
+            } else {
+                for k in 0..rank { w.out.push_u64_le(counts[k] * chunk[k]) }
+                w.out.push_u64_le(size)
+            }
+            pad_to(mut w.out, start + node_size)
+            above.push(IndexEntry { origin: entries[from].origin.clone(), size: entries[from].size, at: start })
+        }
+        if nodes == 1 { return first }
+        entries = above
+        level += 1
+    }
+}
+
+priv struct IndexEntry { origin: Vec<u64>, size: u64, at: u64 }
+
+/// Stores values of variable length in global heaps, and returns the references to them. `width` is
+/// the size of what their lengths count.
+priv fn Writer.store_values(mut w: Writer, values: [Vec<u8>], width: u64) -> Vec<u8> fails { Error } {
+    let cells: Vec<u8> = Vec.with_capacity<u8>(16 * values.len())
+    let next: u64 = 0
+    while next < values.len() {
+        // Fill a heap of 4 KiB, or a larger one for a long value.
+        let end = next
+        let size: u64 = 16
+        while end < values.len() {
+            let need = if values[end].is_empty() { 0u64 } else { 16 + pad8(values[end].len()) }
+            if size + need > 4096 && size > 16 { break }
+            size += need
+            end += 1
+        }
+        let total = std.num.max(size, 4096)
+        pad_to(mut w.out, pad8(w.out.len()))
+        let start = w.out.len()
+        if size > 16 {
+            w.out.push_bytes(b"GCOL")
+            w.out.push_bytes([1u8, 0, 0, 0])
+            w.out.push_u64_le(total)
+        }
+        let index: u64 = 0
+        for v in values[next..end] {
+            if v.len() / width > 0xffff_ffff { fail Error.TooLarge }
+            cells.push_u32_le((v.len() / width).to_u32())
+            if v.is_empty() { cells.push_u64_le(0); cells.push_u32_le(0); continue }
+            index += 1
+            cells.push_u64_le(start)
+            cells.push_u32_le(index.to_u32())
+            w.out.push_u16_le(index.to_u16())
+            w.out.push_u16_le(0)
+            w.out.push_u32_le(0)
+            w.out.push_u64_le(v.len())
+            w.out.push_bytes(v)
+            pad_to(mut w.out, pad8(w.out.len()))
+        }
+        if size > 16 {
+            // The free space at the end counts as object 0.
+            let left = start + total - w.out.len()
+            if left >= 16 { w.out.push_u64_le(0); w.out.push_u64_le(left) }
+            pad_to(mut w.out, start + total)
+        }
+        next = end
+    }
+    cells
+}
+
+/// Finishes the file and returns its bytes.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> fails { Error } {
+    let Writer { out, nodes } = move w
+    pad_to(mut out, pad8(out.len()))
+    // Links need addresses, so work out where every header goes first. An address doesn't change
+    // the size of the message it is in.
+    let nowhere: Vec<u64> = Vec.filled(nodes.len(), 0)
+    // How many links lead to each object. The root group has one from the start of the file.
+    let counts: Vec<u64> = Vec.filled(nodes.len(), 0)
+    counts[0] = 1
+    for n in nodes {
+        for (_, link) in n.links.entries_cloned() { if link is .Node(i) { counts[i] += 1 } }
+    }
+    let no_table = NewTable { root: 0, heap: 0 }
+    let places: Vec<u64> = []
+    let at = out.len()
+    for i in 0..nodes.len() {
+        places.push(at)
+        at += pad8(header_bytes(nodes[i], counts[i], nowhere, no_table)?.len())
+    }
+    // The tables of large groups follow the headers.
+    let tables: Vec<u8> = []
+    let found: Vec<NewTable> = []
+    for n in nodes { found.push(if n.has_table() { put_table(mut tables, at, n, places) } else { no_table }) }
+    for i in 0..nodes.len() {
+        out.push_bytes(header_bytes(nodes[i], counts[i], places, found[i])?)
+        pad_to(mut out, pad8(out.len()))
+    }
+    out.push_bytes(tables)
+    let head: Vec<u8> = []
+    head.push_bytes(SIGNATURE)
+    head.push_bytes([2u8, 8, 8, 0])
+    head.push_u64_le(0)
+    head.push_u64_le(UNDEFINED)
+    head.push_u64_le(out.len())
+    head.push_u64_le(places[0])
+    let sum = lookup3(head)
+    head.push_u32_le(sum)
+    let _ = std.slice.copy_bytes(mut out[0..SUPERBLOCK_SIZE], head)
+    out
+}
+
+/// Where the older form of a group's links is.
+@derive(Copy)
+priv struct NewTable { root: u64, heap: u64 }
+
+/// Whether the links go in a sorted table instead of the header, where the library would have to
+/// look through all of them. The table can't hold external links.
+priv fn NewNode.has_table(n: NewNode) -> bool {
+    if n.links.len() <= 8 { return false }
+    for (_, link) in n.links.entries_cloned() { if link is .External { .. } { return false } }
+    true
+}
+
+/// The most links in a leaf of the table, and the most children in a node above. A file with a
+/// version 2 superblock can't choose other numbers.
+priv const TABLE_LEAF: u64 = 8
+priv const TABLE_NODE: u64 = 32
+
+/// Adds a group's links to `out`, which will be at `base` in the file: a heap of names, leaves with
+/// the sorted links, and a tree above them.
+priv fn put_table(mut out: Vec<u8>, base: u64, n: NewNode, places: [u64]) -> NewTable {
+    // The heap starts with the empty name, which is below all others.
+    let names: Vec<u8> = Vec.filled(8, 0)
+    let entries: Vec<(u64, u64, u64)> = []
+    for (name, link) in n.links.entries_cloned() {
+        let at = put_name(mut names, name)
+        match link {
+            .Node(i) => entries.push((at, places[i], UNDEFINED)),
+            .Soft(to) => { let value = put_name(mut names, to); entries.push((at, UNDEFINED, value)) }
+            .External { .. } => (),
+        }
+    }
+    let heap = base + out.len()
+    out.push_bytes(b"HEAP")
+    out.push_u32_le(0)
+    out.push_u64_le(names.len())
+    // No free space.
+    out.push_u64_le(1)
+    out.push_u64_le(heap + 32)
+    out.push_bytes(names)
+    // The nodes of one level: where each is, and its last name.
+    let below: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    while next < entries.len() {
+        let end = std.num.min(next + TABLE_LEAF, entries.len())
+        let start = out.len()
+        below.push((base + start, entries[end - 1].0))
+        out.push_bytes(b"SNOD")
+        out.push_u16_le(1)
+        out.push_u16_le((end - next).to_u16())
+        for (name, at, value) in entries.view_of()[next..end] {
+            out.push_u64_le(name)
+            out.push_u64_le(at)
+            out.push_u32_le(if value == UNDEFINED { 0u32 } else { 2u32 })
+            out.push_u32_le(0)
+            out.push_u64_le(if value == UNDEFINED { 0u64 } else { value })
+            out.push_u64_le(0)
+        }
+        pad_to(mut out, start + 8 + 40 * TABLE_LEAF)
+        next = end
+    }
+    let level: u8 = 0
+    let node_size = 24 + 8 * TABLE_NODE + 8 * (TABLE_NODE + 1)
+    loop {
+        let above: Vec<(u64, u64)> = []
+        let nodes = div_up(below.len(), TABLE_NODE)
+        for i in 0..nodes {
+            let from = i * TABLE_NODE
+            let to = std.num.min(from + TABLE_NODE, below.len())
+            let start = out.len()
+            let at = base + start
+            above.push((at, below[to - 1].1))
+            out.push_bytes(b"TREE")
+            out.push_bytes([0u8, level])
+            out.push_u16_le((to - from).to_u16())
+            out.push_u64_le(if i == 0 { UNDEFINED } else { at - node_size })
+            out.push_u64_le(if i + 1 == nodes { UNDEFINED } else { at + node_size })
+            out.push_u64_le(if from == 0 { 0u64 } else { below[from - 1].1 })
+            for (child, last) in below.view_of()[from..to] {
+                out.push_u64_le(child)
+                out.push_u64_le(last)
+            }
+            pad_to(mut out, start + node_size)
+        }
+        if nodes == 1 { return NewTable { root: above[0].0, heap } }
+        below = above
+        level += 1
+    }
+}
+
+/// Adds a name to a heap, and returns where it is.
+priv fn put_name(mut heap: Vec<u8>, name: str) -> u64 {
+    let at = heap.len()
+    heap.push_bytes(std.bytes.of_str(name))
+    heap.push(0)
+    pad_to(mut heap, pad8(heap.len()))
+    at
+}
+
+priv fn header_bytes(n: NewNode, count: u64, places: [u64], table: NewTable) -> Vec<u8> fails { Error } {
+    let m: Vec<u8> = n.messages.clone()
+    if n.has_table() {
+        let b: Vec<u8> = []
+        b.push_u64_le(table.root)
+        b.push_u64_le(table.heap)
+        put_message(mut m, SYMBOL_TABLE, 0, b)?
+    } else if n.is_group {
+        // No heap for links, so they all follow as messages.
+        put_message(mut m, LINK_INFO, 0, NO_HEAP)?
+        put_message(mut m, GROUP_INFO, 1, [0u8, 0])?
+        for (name, link) in n.links.entries_cloned() {
+            let b: Vec<u8> = [1]
+            // The size of the name's length, and flags for a stored kind and UTF-8.
+            let width = width_for(name.len())
+            let kind: u8 = match link { .Node(_) => 0, .Soft(_) => 1, .External { .. } => 64 }
+            b.push((if width == 1 { 0u8 } else { 1u8 }) | 16 | (if kind == 0 { 0u8 } else { 8u8 }))
+            if kind != 0 { b.push(kind) }
+            b.push(1)
+            if width == 1 { b.push(name.len().to_u8()) } else { b.push_u16_le(name.len().to_u16()) }
+            b.push_bytes(std.bytes.of_str(name))
+            match link {
+                .Node(i) => b.push_u64_le(places[i]),
+                .Soft(to) => {
+                    b.push_u16_le(to.len().to_u16())
+                    b.push_bytes(std.bytes.of_str(to))
+                }
+                .External { file, path } => {
+                    b.push_u16_le((file.len() + path.len() + 3).to_u16())
+                    b.push(0)
+                    b.push_bytes(std.bytes.of_str(file))
+                    b.push(0)
+                    b.push_bytes(std.bytes.of_str(path))
+                    b.push(0)
+                }
+            }
+            put_message(mut m, LINK, 0, b)?
+        }
+    }
+    if !n.attribute_bytes.is_empty() {
+        // The attributes follow as messages, but the library only looks for them after this one.
+        put_message(mut m, ATTRIBUTE_INFO, 4, NO_HEAP)?
+        m.push_bytes(n.attribute_bytes)
+    }
+    if count > 1 {
+        if count > 0xffff_ffff { fail Error.TooLarge }
+        let b: Vec<u8> = [0]
+        b.push_u32_le(count.to_u32())
+        put_message(mut m, REFERENCE_COUNT, 0, b)?
+    }
+    if m.len() > 0xffff_ffff { fail Error.TooLarge }
+    let out: Vec<u8> = []
+    out.push_bytes(b"OHDR")
+    // The size of the messages takes 4 bytes.
+    out.push_bytes([2u8, 2])
+    out.push_u32_le(m.len().to_u32())
+    out.push_bytes(m)
+    let sum = lookup3(out)
+    out.push_u32_le(sum)
+    out
+}
+
+priv fn put_message(mut out: Vec<u8>, kind: u64, flags: u8, body: [u8]) fails { Error } {
+    if body.len() > 65_535 { fail Error.TooLarge }
+    out.push(kind.to_u8())
+    out.push_u16_le(body.len().to_u16())
+    out.push(flags)
+    out.push_bytes(body)
+}
+
+priv fn put_space(mut out: Vec<u8>, dims: [u64], max: [u64], null: bool) {
+    out.push_bytes([2u8, dims.len().to_u8(), if max.is_empty() { 0u8 } else { 1u8 }, if null { 2u8 } else if dims.is_empty() { 0u8 } else { 1u8 }])
+    for n in dims { out.push_u64_le(n) }
+    for n in max { out.push_u64_le(n) }
+}
+
+/// Writes a datatype. This is the reverse of [[read_datatype]].
+priv fn put_datatype(mut out: Vec<u8>, t: Datatype) fails { Error } {
+    match t {
+        .Int { size, signed, big_endian, bits } => {
+            put_type_head(mut out, 0, 1, (if big_endian { 1u64 } else { 0u64 }) | (if signed { 8u64 } else { 0u64 }), size)?
+            out.push_u16_le(bits.offset.to_u16())
+            out.push_u16_le(bits.count.to_u16())
+        }
+        .Float { size, big_endian, format: f } => {
+            put_type_head(mut out, 1, 1, (if big_endian { 1u64 } else { 0u64 }) | (if f.implied { 32u64 } else { 0u64 }) | (f.sign << 8), size)?
+            let low = std.num.min(std.num.min(f.mantissa.offset, f.exponent.offset), f.sign)
+            let high = std.num.max(std.num.max(f.mantissa.offset + f.mantissa.count, f.exponent.offset + f.exponent.count), f.sign + 1)
+            out.push_u16_le(low.to_u16())
+            out.push_u16_le((high - low).to_u16())
+            out.push_bytes([f.exponent.offset.to_u8(), f.exponent.count.to_u8(), f.mantissa.offset.to_u8(), f.mantissa.count.to_u8()])
+            out.push_u32_le(f.bias.to_u32())
+        }
+        .Text { size, padding, utf8 } => {
+            let p: u64 = match padding { .NulTerminated => 0, .NulPadded => 1, .SpacePadded => 2 }
+            put_type_head(mut out, 3, 1, p | (if utf8 { 16u64 } else { 0u64 }), size)?
+        }
+        .VarText { utf8 } => {
+            put_type_head(mut out, 9, 1, 1 | (if utf8 { 256u64 } else { 0u64 }), 16)?
+            put_type_head(mut out, 3, 1, if utf8 { 16u64 } else { 0u64 }, 1)?
+        }
+        .Compound { size, fields } => {
+            if fields.is_empty() || fields.len() > 65_535 { fail Error.Invalid }
+            put_type_head(mut out, 6, 3, fields.len(), size)?
+            for f in fields {
+                if f.name.is_empty() || f.name.contains("\0") || f.offset > size || f.datatype.size() > size - f.offset { fail Error.Invalid }
+                out.push_bytes(std.bytes.of_str(f.name))
+                out.push(0)
+                for i in 0..width_for(size) { out.push((f.offset >> (8 * i)).to_u8()) }
+                put_datatype(mut out, f.datatype)?
+            }
+        }
+        .Enum { of, members } => {
+            let base = of.view()
+            let .Int { size, big_endian, .. } = base else { fail Error.Invalid }
+            if members.is_empty() || members.len() > 65_535 || size > 8 { fail Error.Invalid }
+            put_type_head(mut out, 8, 3, members.len(), size)?
+            put_datatype(mut out, base)?
+            for m in members {
+                if m.name.is_empty() || m.name.contains("\0") { fail Error.Invalid }
+                out.push_bytes(std.bytes.of_str(m.name))
+                out.push(0)
+            }
+            for m in members {
+                let v: Vec<u8> = Vec.filled(size, 0)
+                put(mut v, 0, size, big_endian, m.value.to_u64())
+                out.push_bytes(v)
+            }
+        }
+        .Array { of, dims } => {
+            if dims.is_empty() || dims.len() > 32 || dims.contains(0) { fail Error.Invalid }
+            put_type_head(mut out, 10, 3, 0, times(product(dims)?, of.view().size())?)?
+            out.push(dims.len().to_u8())
+            for n in dims { out.push_u32_le(n.to_u32()) }
+            put_datatype(mut out, of.view())?
+        }
+        .Opaque { size, tag } => {
+            if tag.len() > 247 || tag.contains("\0") { fail Error.Invalid }
+            let room = pad8(tag.len())
+            put_type_head(mut out, 5, 1, room, size)?
+            out.push_bytes(std.bytes.of_str(tag))
+            for _ in tag.len()..room { out.push(0) }
+        }
+        .Bitfield { size, big_endian, bits } => {
+            put_type_head(mut out, 4, 1, if big_endian { 1u64 } else { 0u64 }, size)?
+            out.push_u16_le(bits.offset.to_u16())
+            out.push_u16_le(bits.count.to_u16())
+        }
+        // These point into a file, so they mean nothing in another one.
+        .Reference { .. } | .Other { .. } => fail Error.Mismatch,
+        .Sequence { of } => {
+            put_type_head(mut out, 9, 1, 0, 16)?
+            put_datatype(mut out, of.view())?
+        }
+    }
+}
+
+priv fn put_type_head(mut out: Vec<u8>, class: u64, version: u64, bits: u64, size: u64) fails { Error } {
+    if size == 0 || size > 0xffff_ffff { fail Error.Invalid }
+    out.push((class | (version << 4)).to_u8())
+    for i in 0..3 { out.push((bits >> (8 * i)).to_u8()) }
+    out.push_u32_le(size.to_u32())
+}

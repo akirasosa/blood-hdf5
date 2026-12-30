@@ -1,0 +1,127 @@
+/// Attributes: small named values attached to groups, datasets and committed datatypes.
+namespace hdf5
+
+pub struct Attribute { pub name: str, pub value: Array }
+
+/// Reads all attributes of the object at `path`, sorted by name.
+pub fn File.attributes(f: File, path: str) -> Vec<Attribute> fails { Error } {
+    let out: Vec<Attribute> = []
+    let types = std.BTreeMap.new<u64, Datatype>()
+    // Many attributes can share one large type.
+    let room = f.max_bytes
+    for at in attribute_places(f.bytes, locate(f, path)?)? {
+        let a = f.with_max_bytes(room).attribute_at(at, mut types)?
+        let used = a.name.len() + a.value.bytes.len() + 128 * parts(a.value.datatype)
+        for v in a.value.heap { used += v.len() }
+        if used > room { fail Error.TooLarge }
+        room -= used
+        out.push(a)
+    }
+    out.sort_by { (a: Attribute, b: Attribute) -> Ordering => a.name.cmp(b.name) }
+    out
+}
+
+/// Lists the names of the object's attributes, sorted.
+pub fn File.attribute_names(f: File, path: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for at in attribute_places(f.bytes, locate(f, path)?)? { out.push(name_of(attribute_name(f.bytes, at)?)) }
+    out.sort()
+    out
+}
+
+/// Reads one attribute of the object at `path`.
+pub fn File.attribute(f: File, path: str, name: str) -> Array fails { Error } {
+    let want: [u8] = name
+    for at in attribute_places(f.bytes, locate(f, path)?)? {
+        if attribute_name(f.bytes, at)? == want {
+            let types = std.BTreeMap.new<u64, Datatype>()
+            return f.attribute_at(at, mut types)?.value
+        }
+    }
+    fail Error.NotFound
+}
+
+/// Where each attribute message starts.
+priv fn attribute_places(d: [u8], header: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let used: u64 = 0
+    for m in messages(d, header)? {
+        if m.kind == ATTRIBUTE {
+            out.push(m.at)
+        } else if m.kind == ATTRIBUTE_INFO {
+            // Many attributes, or large ones, are in a fractal heap.
+            let at = m.at + 2 + (if uint(d, m.at + 1, 1)? & 1 == 1 { 2u64 } else { 0u64 })
+            let .Some(heap) = maybe_address(d, at)? else { continue }
+            let h = open_heap(d, heap)?
+            let tree = address(d, at + 8)?
+            let found = records(d, tree, 8, .None)?
+            if found.size != h.id_size + 9 { fail Error.Corrupt { at: tree } }
+            for r in found.at {
+                if uint(d, r + h.id_size, 1)? & 2 != 0 { fail Error.Unsupported { feature: .SharedMessage } }
+                let (place, size) = heap_object(d, mut h, r)?
+                let _ = span(d, place, size)?
+                // Different attributes are in different places.
+                used += size
+                let h = attribute_head(d, place)?
+                if used > d.len() || 8 + h.name + h.datatype + h.space > size { fail Error.Corrupt { at: heap } }
+                out.push(place)
+            }
+        }
+    }
+    out
+}
+
+/// The sizes at the start of an attribute message, and where its name starts.
+priv struct AttributeHead { version: u64, flags: u64, name: u64, datatype: u64, space: u64, at: u64 }
+
+priv fn attribute_head(d: [u8], at: u64) -> AttributeHead fails { Error } {
+    let version = uint(d, at, 1)?
+    if version == 0 || version > 3 { fail Error.Corrupt { at } }
+    AttributeHead {
+        version,
+        flags: if version == 1 { 0u64 } else { uint(d, at + 1, 1)? },
+        name: uint(d, at + 2, 2)?,
+        datatype: uint(d, at + 4, 2)?,
+        space: uint(d, at + 6, 2)?,
+        at: at + (if version == 3 { 9u64 } else { 8u64 }),
+    }
+}
+
+priv fn attribute_name(d: [u8], at: u64) -> [u8] from { d } fails { Error } {
+    let h = attribute_head(d, at)?
+    until_nul(span(d, h.at, h.name)?)
+}
+
+/// Counts a type and the types inside it, to estimate the memory it takes.
+priv fn parts(t: Datatype) -> u64 {
+    match t {
+        .Compound { fields, .. } => { let n: u64 = 1; for f in fields { n += parts(f.datatype) }; n }
+        .Enum { members, .. } => 1 + members.len(),
+        .Array { of, .. } | .Sequence { of } => 1 + parts(of.view()),
+        _ => 1,
+    }
+}
+
+/// Reads an attribute. `types` keeps the committed types that were read, by address.
+priv fn File.attribute_at(f: File, start: u64, mut types: std.BTreeMap<u64, Datatype>) -> Attribute fails { Error } {
+    let d = f.bytes
+    let h = attribute_head(d, start)?
+    let name = name_of(until_nul(span(d, h.at, h.name)?))
+    // The first version padded each part to a multiple of 8 bytes.
+    let old = h.version == 1
+    let at = h.at + (if old { pad8(h.name) } else { h.name })
+    let datatype = if h.flags & 1 == 0 { read_datatype(d, at)? } else {
+        let holder = shared_header(d, at)?
+        if types.get_cloned(holder) is .Some(t) { t } else {
+            let t = read_datatype(d, shared(d, DATATYPE, at)?.at)?
+            types.insert(holder, t.clone())
+            t
+        }
+    }
+    at += if old { pad8(h.datatype) } else { h.datatype }
+    let space = read_space(d, if h.flags & 2 != 0 { shared(d, DATASPACE, at)?.at } else { at })?
+    at += if old { pad8(h.space) } else { h.space }
+    if space.null { return Attribute { name, value: make_array(f, datatype, [], true, [])? } }
+    let bytes = span(d, at, check_size(f, space.dims, datatype.size())?)?.to_vec()
+    Attribute { name, value: make_array(f, datatype, space.dims, false, bytes)? }
+}

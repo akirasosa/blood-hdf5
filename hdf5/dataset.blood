@@ -1,0 +1,244 @@
+/// Datasets: their shape, type, and where their values are.
+namespace hdf5
+
+/// A dataset's description. [[File.read]] gets its values.
+pub struct Dataset {
+    /// The size of each dimension. A single value has none.
+    pub dims: Vec<u64>
+    /// How far each dimension can grow. `std.u64.MAX` is unlimited.
+    pub max_dims: Vec<u64>
+    /// Whether this dataset has no values, and not even a shape. h5py calls it `Empty`.
+    pub null: bool
+    pub datatype: Datatype
+    pub layout: Layout
+    pub filters: Vec<Filter>
+    /// The value of elements that were never written, as stored. Empty means zero.
+    pub fill: Vec<u8>
+    /// The stored chunks, in the order of their numbers.
+    priv chunks: Vec<Chunk>
+}
+
+@derive(Eq, Show)
+pub enum Layout {
+    /// The values are in the object header.
+    Compact { at: u64, size: u64 },
+    /// The values are in one piece. Without an address, none were written.
+    Contiguous { at: Option<u64> },
+    /// The values are cut into chunks of this shape.
+    Chunked { chunk: Vec<u64> },
+    /// The values come from other datasets.
+    Virtual { at: u64, size: u64 },
+    /// The values are in files that aren't HDF5.
+    External,
+}
+
+/// One step that was applied to each chunk, by its registered number.
+@derive(Eq, Show)
+pub struct Filter { pub id: u64, pub params: Vec<u64> }
+
+/// A stored chunk.
+@derive(Eq, Show, Copy)
+pub struct Chunk {
+    /// The chunk's place, counting the chunks of the whole dataset in row-major order.
+    pub number: u64
+    /// Where its bytes are, counted from the start of the HDF5 data.
+    pub at: u64
+    pub size: u64
+    /// Bit `i` is set if filter `i` was skipped.
+    pub skipped: u64
+}
+
+/// Opens the dataset at `path`.
+pub fn File.dataset(f: File, path: str) -> Dataset fails { Error } { dataset_at(f.bytes, locate(f, path)?)? }
+
+/// The number of elements.
+pub fn Dataset.len(ds: Dataset) -> u64 {
+    if ds.null || ds.dims.contains(0) { return 0 }
+    let n: u64 = 1
+    for x in ds.dims { n *= x }
+    n
+}
+
+/// The chunks that were written. Chunks that never were hold the fill value.
+pub fn Dataset.stored_chunks(ds: Dataset) -> [Chunk] from { ds } { ds.chunks.view_of() }
+
+/// Where a chunk starts in the dataset.
+pub fn Dataset.chunk_origin(ds: Dataset, c: Chunk) -> Vec<u64> {
+    let .Chunked { chunk } = ds.layout else { return [] }
+    let out: Vec<u64> = Vec.filled(chunk.len(), 0)
+    let rest = c.number
+    let i = chunk.len()
+    while i > 0 {
+        i -= 1
+        let across = std.num.max(div_up(ds.dims[i], chunk[i]), 1)
+        out[i] = rest % across * chunk[i]
+        rest /= across
+    }
+    out
+}
+
+/// The dimensions of a dataset or attribute.
+priv struct Space { dims: Vec<u64>, max_dims: Vec<u64>, null: bool }
+
+priv fn read_space(d: [u8], at: u64) -> Space fails { Error } {
+    let version = uint(d, at, 1)?
+    if version != 1 && version != 2 { fail Error.Corrupt { at } }
+    let first = at + (if version == 1 { 8u64 } else { 4u64 })
+    let rank = uint(d, at + 1, 1)?
+    if rank > 32 { fail Error.Corrupt { at } }
+    let dims: Vec<u64> = []
+    for i in 0..rank { dims.push(uint(d, first + 8 * i, 8)?) }
+    let max_dims: Vec<u64> = []
+    if uint(d, at + 2, 1)? & 1 == 1 {
+        for i in 0..rank { max_dims.push(uint(d, first + 8 * (rank + i), 8)?) }
+    } else {
+        max_dims = dims.clone()
+    }
+    // Later code can then multiply sizes freely.
+    let _ = product(dims)?
+    Space { dims, max_dims, null: version == 2 && uint(d, at + 3, 1)? == 2 }
+}
+
+priv fn dataset_at(d: [u8], header: u64) -> Dataset fails { Error } {
+    let space: Option<Space> = .None
+    let datatype: Option<Datatype> = .None
+    let stored: Option<(Layout, Index, u64)> = .None
+    let filters: Vec<Filter> = []
+    let fill: Vec<u8> = []
+    let external = false
+    for m in messages(d, header)? {
+        if m.kind == DATASPACE {
+            space = .Some(read_space(d, m.at)?)
+        } else if m.kind == DATATYPE {
+            datatype = .Some(read_datatype(d, m.at)?)
+        } else if m.kind == FILL {
+            fill = read_fill(d, m.at)?
+        } else if m.kind == OLD_FILL && fill.is_empty() {
+            fill = span(d, m.at + 4, uint(d, m.at, 4)?)?.to_vec()
+        } else if m.kind == LAYOUT {
+            stored = .Some(read_layout(d, m.at)?)
+        } else if m.kind == FILTERS {
+            filters = read_filters(d, m.at)?
+        } else if m.kind == EXTERNAL_FILES {
+            external = true
+        }
+    }
+    let .Some(Space { dims, max_dims, null }) = space else { fail Error.NotFound }
+    let .Some(datatype) = datatype else { fail Error.NotFound }
+    let .Some((layout, index, at)) = stored else { fail Error.NotFound }
+    let _ = times(product(dims)?, datatype.size())?
+    if !fill.is_empty() && fill.len() != datatype.size() { fail Error.Corrupt { at: header } }
+    let ds = Dataset { dims, max_dims, null, datatype, layout: if external { .External } else { layout }, filters, fill, chunks: [] }
+    if ds.layout is .Chunked { chunk } && !null {
+        if chunk.len() != ds.dims.len() { fail Error.Corrupt { at: header } }
+        let found = find_chunks(d, ds, chunk, index, at)?
+        // Chunks don't overlap. Many that share their bytes would take forever to unpack.
+        let stored: u64 = 0
+        for c in found {
+            stored = plus(stored, c.size)?
+            if stored > d.len() { fail Error.Corrupt { at: c.at } }
+        }
+        ds.chunks = found
+    }
+    ds
+}
+
+priv fn read_fill(d: [u8], at: u64) -> Vec<u8> fails { Error } {
+    let version = uint(d, at, 1)?
+    if version == 3 {
+        if uint(d, at + 1, 1)? & 32 == 0 { return [] }
+        return span(d, at + 6, uint(d, at + 2, 4)?)?.to_vec()
+    }
+    if version != 1 && version != 2 { fail Error.Corrupt { at } }
+    if version == 2 && uint(d, at + 3, 1)? == 0 { return [] }
+    let size = uint(d, at + 4, 4)?
+    // Files from before version 2 write -1 for "no value".
+    if size == 0xffff_ffff { return [] }
+    span(d, at + 8, size)?.to_vec()
+}
+
+/// Reads where the values are. For chunks, that is an index and its address.
+priv fn read_layout(d: [u8], at: u64) -> (Layout, Index, u64) fails { Error } {
+    let version = uint(d, at, 1)?
+    if version == 0 || version > 5 { fail Error.Unsupported { feature: .LayoutVersion } }
+    if version < 3 {
+        let rank = uint(d, at + 1, 1)?
+        let class = uint(d, at + 2, 1)?
+        let sizes = at + 8 + (if class == 0 { 0u64 } else { 8u64 })
+        return match class {
+            0 => (Layout.Compact { at: sizes + 4 * rank + 4, size: uint(d, sizes + 4 * rank, 4)? }, .None, 0),
+            1 => (Layout.Contiguous { at: maybe_address(d, at + 8)? }, .None, 0),
+            2 => (Layout.Chunked { chunk: chunk_shape(d, sizes, rank, 4)? }, .Tree, uint(d, at + 8, 8)?),
+            _ => fail Error.Corrupt { at },
+        }
+    }
+    match uint(d, at + 1, 1)? {
+        0 => (Layout.Compact { at: at + 4, size: uint(d, at + 2, 2)? }, .None, 0),
+        1 => (Layout.Contiguous { at: maybe_address(d, at + 2)? }, .None, 0),
+        2 => if version > 3 { read_indexed(d, at)? } else {
+            (Layout.Chunked { chunk: chunk_shape(d, at + 11, uint(d, at + 2, 1)?, 4)? }, .Tree, uint(d, at + 3, 8)?)
+        }
+        3 => {
+            let .Some(heap) = maybe_address(d, at + 2)? else { return (Layout.Virtual { at: 0, size: 0 }, .None, 0) }
+            let c = new_collections()
+            let (block, size) = find_value(mut c, d, heap, uint(d, at + 10, 4)?)?
+            (Layout.Virtual { at: block, size }, .None, 0)
+        }
+        _ => fail Error.Corrupt { at },
+    }
+}
+
+/// Reads a chunk's shape. The last of the `rank` stored sizes is that of an element.
+priv fn chunk_shape(d: [u8], at: u64, rank: u64, width: u64) -> Vec<u64> fails { Error } {
+    if rank < 2 || width == 0 || width > 8 { fail Error.Corrupt { at } }
+    let chunk: Vec<u64> = []
+    for i in 0..rank - 1 {
+        let n = uint(d, at + width * i, width)?
+        if n == 0 { fail Error.Corrupt { at } }
+        chunk.push(n)
+    }
+    chunk
+}
+
+/// Reads a chunked layout of version 4 or 5, which names one of five chunk indexes.
+priv fn read_indexed(d: [u8], message: u64) -> (Layout, Index, u64) fails { Error } {
+    let flags = uint(d, message + 2, 1)?
+    let rank = uint(d, message + 3, 1)?
+    let width = uint(d, message + 4, 1)?
+    let chunk = chunk_shape(d, message + 5, rank, width)?
+    let at = message + 5 + width * rank
+    let kind = uint(d, at, 1)?
+    at += 1
+    let whole_edges = flags & 1 == 0
+    // After the kind come settings that the index's own header repeats.
+    let (index, settings): (Index, u64) = match kind {
+        1 => if flags & 2 == 0 { (.Single { size: .None, skipped: 0 }, 0) } else { (.Single { size: .Some(uint(d, at, 8)?), skipped: uint(d, at + 8, 4)? }, 12) },
+        2 => (.Implicit, 0),
+        3 => (.Fixed { whole_edges }, 1),
+        4 => (.Extensible { whole_edges }, 5),
+        5 => (.Tree2 { whole_edges }, 6),
+        _ => fail Error.Corrupt { at },
+    }
+    (.Chunked { chunk }, index, uint(d, at + settings, 8)?)
+}
+
+priv fn read_filters(d: [u8], message: u64) -> Vec<Filter> fails { Error } {
+    let version = uint(d, message, 1)?
+    if version != 1 && version != 2 { fail Error.Corrupt { at: message } }
+    let at = message + (if version == 1 { 8u64 } else { 2u64 })
+    let out: Vec<Filter> = []
+    for _ in 0..uint(d, message + 1, 1)? {
+        let id = uint(d, at, 2)?
+        let named = version == 1 || id >= 256
+        let name = if named { uint(d, at + 2, 2)? } else { 0u64 }
+        at += if named { 4u64 } else { 2u64 }
+        let count = uint(d, at + 2, 2)?
+        at += 4 + name
+        let params: Vec<u64> = []
+        for i in 0..count { params.push(uint(d, at + 4 * i, 4)?) }
+        at += 4 * count
+        if version == 1 && count % 2 == 1 { at += 4 }
+        out.push(Filter { id, params })
+    }
+    out
+}

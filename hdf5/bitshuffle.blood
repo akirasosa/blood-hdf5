@@ -1,0 +1,99 @@
+/// Bitshuffle, HDF5 filter 32008, which stores the lowest bits of all values together, then the
+/// next bits, and so on.
+///
+/// Compressed, a chunk is a big-endian `u64` size and `u32` block size, both in bytes, then blocks.
+/// Each block is a big-endian `u32` length and compressed bytes. Unpacked, a block of `n` values
+/// holds one plane of `n / 8` bytes for each bit of a value. The last `n % 8` values of a chunk are
+/// stored as they are. Without compression there is only the data.
+namespace hdf5
+
+priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8> fails { Error } {
+    if params.len() < 3 || params[2] == 0 || params[2] > 1 << 20 { fail Error.Corrupt { at } }
+    let width = params[2]
+    let method: u64 = if params.len() > 4 { params[4] } else { 0 }
+    let (total, block, next) = if method == 0 {
+        // The block size bitshuffle picks when it is given none.
+        let given: u64 = if params.len() > 3 { params[3] } else { 0 }
+        (d.len(), if given == 0 { std.num.max(8192 / width / 8 * 8, 128) } else { given }, 0u64)
+    } else if method == 2 || method == 3 {
+        (big(d, 0, 8)?, big(d, 8, 4)? / width, 12u64)
+    } else {
+        fail Error.Unsupported { feature: .Filter { id: BITSHUFFLE } }
+    }
+    if total > limit || total % width != 0 || block == 0 || block % 8 != 0 { fail Error.Corrupt { at } }
+    let n = total / width
+    let out: Vec<u8> = Vec.filled(total, 0)
+    // Values up to the last multiple of 8 are in planes, even when they don't fill a block.
+    let whole = n / 8 * 8
+    let planes: Vec<u8> = []
+    let done: u64 = 0
+    while done < whole {
+        let count = std.num.min(block, whole - done)
+        let size = count * width
+        let to = done * width
+        if method == 0 {
+            unshuffle_bits(span(d, next, size)?, width, mut out[to..to + size])
+            next += size
+        } else {
+            let packed = span(d, next + 4, big(d, next, 4)?)?
+            next += 4 + packed.len()
+            if method == 2 {
+                if planes.len() != size { planes = Vec.filled(size, 0) }
+                let got = lz4.decompress_block_slice(packed, mut planes.items.slice_mut(0, size)) catch { _ => fail Error.Corrupt { at } }
+                if got != size { fail Error.Corrupt { at } }
+            } else {
+                planes.clear()
+                let _ = std.compress.zstd.decompress_into(packed, size, mut planes) catch { _ => fail Error.Corrupt { at } }
+                if planes.len() != size { fail Error.Corrupt { at } }
+            }
+            unshuffle_bits(planes, width, mut out[to..to + size])
+        }
+        done += count
+    }
+    let rest = span(d, next, total - whole * width)?
+    let _ = std.slice.copy_bytes(mut out[whole * width..total], rest)
+    out
+}
+
+/// Turns bit planes back into values of `width` bytes. The number of values is a multiple of 8.
+priv fn unshuffle_bits(planes: [u8], width: u64, mut out: [u8]) {
+    let stride = out.len() / width / 8
+    if width == 2 {
+        for j in 0..stride {
+            let a = transpose(gather(planes, j, stride))
+            let b = transpose(gather(planes, j + 8 * stride, stride))
+            std.bytes.store_u64_le_slice(mut out, 16 * j, spread(a & 0xffff_ffff) | (spread(b & 0xffff_ffff) << 8))
+            std.bytes.store_u64_le_slice(mut out, 16 * j + 8, spread(a >> 32) | (spread(b >> 32) << 8))
+        }
+        return
+    }
+    for b in 0..width {
+        for j in 0..stride {
+            let t = transpose(gather(planes, j + 8 * b * stride, stride))
+            for k in 0..8 { out[(8 * j + k) * width + b] = (t >> (8 * k)).to_u8() }
+        }
+    }
+}
+
+/// Puts a zero byte after each of four bytes.
+@inline priv fn spread(v: u64) -> u64 {
+    let x = (v | (v << 16)) & 0x0000_ffff_0000_ffff
+    (x | (x << 8)) & 0x00ff_00ff_00ff_00ff
+}
+
+@inline priv fn gather(planes: [u8], at: u64, stride: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..8 { v = v | (planes[at + k * stride].to_u64() << (8 * k)) }
+    v
+}
+
+/// Transposes an 8x8 bit matrix: bit `c` of byte `r` moves to bit `r` of byte `c`.
+@inline priv fn transpose(v: u64) -> u64 {
+    let x = v
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA
+    x = x ^ t ^ (t << 7)
+    t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC
+    x = x ^ t ^ (t << 14)
+    t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0
+    x ^ t ^ (t << 28)
+}

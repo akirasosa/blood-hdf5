@@ -1,0 +1,443 @@
+/// Virtual datasets, whose values come from datasets that are often in other files.
+namespace hdf5
+
+/// Which elements of a dataset one side of a mapping uses along one dimension: blocks of `block`
+/// elements, `stride` apart, `total` elements in all. The last block may be cut short.
+@derive(Copy)
+priv struct Steps { start: u64, stride: u64, block: u64, total: u64 }
+
+/// Where the last element ends. `total` and `block` must not be 0.
+priv fn Steps.end(s: Steps) -> u64 fails { Error } {
+    let last = s.total - 1
+    plus(plus(s.start, times(last / s.block, s.stride)?)?, last % s.block + 1)?
+}
+
+/// The `total` of a selection that grows with the dataset.
+priv const UNLIMITED: u64 = std.u64.MAX
+
+priv struct Mapping { file: str, path: str, from: Option<Vec<Steps>>, to: Option<Vec<Steps>> }
+
+/// How many virtual datasets may be built on each other.
+priv const MAX_LEVELS: u64 = 8
+
+/// How many mappings of virtual datasets below the first one may be followed in all. Each level can
+/// multiply them.
+priv const MAX_NESTED: u64 = 200_000
+
+/// Reads all values of a dataset, like [[File.read]], but also those of a virtual dataset.
+/// `folder` is the folder of this file, where the files it names are looked for. As in the HDF5
+/// library, those names can lead anywhere, so check them first with [[File.virtual_files]] if you
+/// don't trust the file. A file that isn't at its absolute path is looked for in `folder` too.
+/// Values whose source is missing become the fill value, without an error.
+///
+/// The source files are mapped into memory, so they must not be cut short while this runs.
+pub fn File.read_virtual(f: File, ds: Dataset, folder: str) -> Array needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dims = f.virtual_dims(ds, folder)?
+    f.read_virtual_slice(ds, folder, Vec.filled(dims.len(), 0u64), dims)?
+}
+
+/// Reads a box of values like [[File.read_slice]], but also from a virtual dataset.
+pub fn File.read_virtual_slice(f: File, ds: Dataset, folder: str, start: [u64], count: [u64]) -> Array needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !(ds.layout is .Virtual { .. }) || ds.null { return f.read_slice(ds, start, count)? }
+    // Values of variable length point into the file they are in, which this can't keep track of.
+    if ds.datatype.is_variable() { fail Error.Unsupported { feature: .VirtualDataset } }
+    let left = MAX_NESTED
+    let bytes = f.assemble(ds, folder, start, count, 0, mut left)?
+    build_array(ds.datatype.clone(), count.to_vec(), false, bytes, [])
+}
+
+/// The shape of a dataset. That of a virtual dataset can grow with its sources, so `ds.dims` may be
+/// out of date.
+pub fn File.virtual_dims(f: File, ds: Dataset, folder: str) -> Vec<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let left = MAX_NESTED
+    f.resolve_mappings(ds, folder, 0, mut left)?.1
+}
+
+/// Lists the files that a virtual dataset takes values from. A `.` stands for this file, and a `%b`
+/// for a number that counts up from 0.
+pub fn File.virtual_files(f: File, ds: Dataset) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for m in mappings(f.bytes, ds)? { if !out.contains(m.file) { out.push(m.file.clone()) } }
+    out
+}
+
+/// Where to look for a source. Files that moved together with this one are found in its folder.
+priv fn full_path(folder: str, file: str) -> str needs { std.sys.Fs } {
+    if !file.starts_with("/") { return std.path.join(folder, file) }
+    if std.sys.Fs.exists(file) ?? false { file.clone() } else { std.path.join(folder, std.path.file_name(file) ?? file) }
+}
+
+/// The mapping for a source that is reached through a link into another file, or `.None` if it is
+/// missing.
+priv fn linked(f: File, path: str) -> Option<Mapping> fails { Error } {
+    let to = f.resolve(path) catch { Error.NotFound => return .None, _ => ? }
+    match to { .External { file, path: inner } => .Some(Mapping { file: file.clone(), path: inner.clone(), from: .None, to: .None }), _ => .None }
+}
+
+/// The shape of a mapping's source, or `.None` if it is missing.
+priv fn File.source_dims(f: File, m: Mapping, folder: str, level: u64, mut left: u64) -> Option<Vec<u64>> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if level > MAX_LEVELS { fail Error.LinkLoop }
+    if m.file == "." {
+        if linked(f, m.path)? is .Some(next) { return f.source_dims(next, folder, level + 1, mut left)? }
+        let from = f.dataset(m.path) catch { Error.NotFound => return .None, _ => ? }
+        return .Some(f.resolve_mappings(from, folder, level, mut left)?.1)
+    }
+    let full = full_path(folder, m.file)
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(full)) catch { std.sys.IoError { kind: .NotFound, .. } => return .None, _ => ? }
+    defer unmap(move map)
+    let other = File.parse(map.view_of())?.with_max_bytes(f.max_bytes)
+    if linked(other, m.path)? is .Some(next) { return other.source_dims(next, std.path.parent(full) ?? ".", level + 1, mut left)? }
+    let from = other.dataset(m.path) catch { Error.NotFound => return .None, _ => ? }
+    .Some(other.resolve_mappings(from, std.path.parent(full) ?? ".", level, mut left)?.1)
+}
+
+/// Works out the mappings and shape of a virtual dataset. Those that grow are cut to the size of
+/// their sources, and those with a number in their names become one mapping for each source.
+priv fn File.resolve_mappings(f: File, ds: Dataset, folder: str, level: u64, mut left: u64) -> (Vec<Mapping>, Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !(ds.layout is .Virtual { .. }) { return ([], ds.dims.clone()) }
+    let dims = ds.dims.clone()
+    let out: Vec<Mapping> = []
+    if level == MAX_LEVELS { fail Error.LinkLoop }
+    let all = mappings(f.bytes, ds)?
+    if level > 0 {
+        if all.len() > left { fail Error.TooLarge }
+        left -= all.len()
+    }
+    // The stored size of a growing dimension can be out of date, so it is worked out again.
+    for m in all { if growing(m.to) is .Some(dim) && dim < dims.len() { dims[dim] = 0 } }
+    for m in all {
+        if m.to is .Some(steps) {
+            for i in 0..std.num.min(steps.len(), dims.len()) {
+                let s = steps[i]
+                if s.total != UNLIMITED && s.total > 0 && s.block > 0 { dims[i] = std.num.max(dims[i], s.end()?) }
+            }
+        }
+    }
+    for m in all {
+        let .Some(dim) = growing(m.to) else {
+            out.push(Mapping { file: m.file.replace("%%", "%"), path: m.path.replace("%%", "%"), from: m.from.clone(), to: m.to.clone() })
+            continue
+        }
+        let .Some(target) = m.to else { fail Error.Corrupt { at: 0 } }
+        if dim >= dims.len() || target[dim].block == 0 || target[dim].stride == 0 { fail Error.Corrupt { at: 0 } }
+        if counts(m.file) || counts(m.path) {
+            // Block `b` of the target comes from source `b`. The first missing source ends them.
+            let b: u64 = 0
+            loop {
+                let one = Mapping { file: numbered(m.file, b), path: numbered(m.path, b), from: m.from.clone(), to: .None }
+                if f.source_dims(one, folder, level + 1, mut left)?.is_none() { break }
+                let steps = target.clone()
+                let s = steps[dim]
+                steps[dim] = Steps { start: plus(s.start, times(b, s.stride)?)?, stride: 1, block: s.block, total: s.block }
+                dims[dim] = std.num.max(dims[dim], plus(steps[dim].start, s.block)?)
+                out.push(Mapping { file: one.file.clone(), path: one.path.clone(), from: one.from.clone(), to: .Some(steps) })
+                b += 1
+            }
+            continue
+        }
+        let one = Mapping { file: m.file.replace("%%", "%"), path: m.path.replace("%%", "%"), from: .None, to: .None }
+        let .Some(sizes) = f.source_dims(one, folder, level + 1, mut left)? else { continue }
+        let .Some(source) = m.from else { fail Error.Corrupt { at: 0 } }
+        let .Some(along) = growing(m.from) else { fail Error.Corrupt { at: 0 } }
+        let s = source[along]
+        if along >= sizes.len() || s.block == 0 || s.stride == 0 || (s.block != UNLIMITED && s.block > s.stride) { fail Error.Corrupt { at: 0 } }
+        // The source gives all of its elements that fall in a block.
+        let room = sizes[along].saturating_sub(s.start)
+        let total = if s.block == UNLIMITED { room } else { times(room / s.stride, s.block)? + std.num.min(room % s.stride, s.block) }
+        let (from, to) = (source.clone(), target.clone())
+        from[along].total = total
+        to[dim].total = total
+        if from[along].block == UNLIMITED { from[along].block = std.num.max(total, 1) }
+        if to[dim].block == UNLIMITED { to[dim].block = std.num.max(total, 1) }
+        if total > 0 {
+            dims[dim] = std.num.max(dims[dim], to[dim].end()?)
+        }
+        out.push(Mapping { file: one.file.clone(), path: one.path.clone(), from: .Some(from), to: .Some(to) })
+    }
+    (out, dims)
+}
+
+/// The dimension along which a selection has no limit.
+priv fn growing(steps: Option<Vec<Steps>>) -> Option<u64> {
+    let .Some(all) = steps else { return .None }
+    for i in 0..all.len() { if all[i].total == UNLIMITED { return .Some(i) } }
+    .None
+}
+
+/// Whether a name has a `%b`. A `%%` stands for a plain `%`, so `%%b` isn't one.
+priv fn counts(name: str) -> bool { name.replace("%%", "\0").contains("%b") }
+
+priv fn numbered(name: str, b: u64) -> str { name.replace("%%", "\0").replace("%b", "$b").replace("\0", "%") }
+
+priv fn unmap(move m: std.ReadMap) { let _ = try std.ReadMap.close(move m) }
+
+priv fn File.assemble(f: File, ds: Dataset, folder: str, start: [u64], count: [u64], level: u64, mut left: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !(ds.layout is .Virtual { .. }) { return read_region(f, ds, start, count)? }
+    let (all, dims) = f.resolve_mappings(ds, folder, level, mut left)?
+    f.assemble_from(ds, all, dims, folder, start, count, level, mut left)?
+}
+
+/// Like [[File.assemble]], for a dataset that [[File.resolve_mappings]] has worked out.
+priv fn File.assemble_from(f: File, ds: Dataset, all: [Mapping], dims: [u64], folder: str, start: [u64], count: [u64], level: u64, mut left: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !(ds.layout is .Virtual { .. }) { return read_region(f, ds, start, count)? }
+    check_box(dims, start, count)?
+    let out = filled(check_size(f, count, ds.datatype.size())?, ds.fill)
+    if out.is_empty() { return out }
+    for m in all {
+        if m.file == "." {
+            f.fill_in(f, ds, m, dims, folder, start, count, level, mut left, mut out)?
+        } else {
+            f.fill_from(ds, m, dims, folder, start, count, level, mut left, mut out)?
+        }
+    }
+    out
+}
+
+/// Opens the file of one mapping and copies what it gives.
+priv fn File.fill_from(f: File, ds: Dataset, m: Mapping, dims: [u64], folder: str, start: [u64], count: [u64], level: u64, mut left: u64, mut out: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let full = full_path(folder, m.file)
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(full)) catch { std.sys.IoError { kind: .NotFound, .. } => return, _ => ? }
+    defer unmap(move map)
+    let other = File.parse(map.view_of())?.with_max_bytes(f.max_bytes)
+    f.fill_in(other, ds, m, dims, std.path.parent(full) ?? ".", start, count, level, mut left, mut out)?
+}
+
+/// Copies what one mapping gives into the box that is being read.
+priv fn File.fill_in(f: File, other: File, ds: Dataset, m: Mapping, dims: [u64], folder: str, start: [u64], count: [u64], level: u64, mut left: u64, mut out: [u8]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if level > MAX_LEVELS { fail Error.LinkLoop }
+    if linked(other, m.path)? is .Some(next) {
+        let same = Mapping { file: next.file.clone(), path: next.path.clone(), from: m.from.clone(), to: m.to.clone() }
+        return other.fill_from(ds, same, dims, folder, start, count, level + 1, mut left, mut out)?
+    }
+    let from = other.dataset(m.path) catch { Error.NotFound => return, _ => ? }
+    if from.datatype.is_variable() { fail Error.Unsupported { feature: .VirtualDataset } }
+    let (inner, shape) = other.resolve_mappings(from, folder, level + 1, mut left)?
+    let source = steps_for(m.from, shape)?
+    let target = steps_for(m.to, dims)?
+    let size = ds.datatype.size()
+    let sizes = [s.total for s in source]
+    let spans = [s.total for s in target]
+    if product(sizes)? != product(spans)? { fail Error.Corrupt { at: 0 } }
+    if product(sizes)? == 0 { return }
+    // When both sides are single boxes of the same shape, only the part that is wanted is read.
+    if is_box(source) && is_box(target) && squeezed(sizes) == squeezed(spans) {
+        let low: Vec<u64> = []
+        let n: Vec<u64> = []
+        for i in 0..target.len() {
+            let a = std.num.max(target[i].start, start[i])
+            let b = std.num.min(target[i].start + spans[i], start[i] + count[i])
+            if a >= b { return }
+            low.push(a)
+            n.push(b - a)
+        }
+        let (at, wanted): (Vec<u64>, Vec<u64>) = ([], [])
+        let k: u64 = 0
+        for i in 0..source.len() {
+            if sizes[i] == 1 { at.push(source[i].start); wanted.push(1); continue }
+            while spans[k] == 1 { k += 1 }
+            at.push(source[i].start + low[k] - target[k].start)
+            wanted.push(n[k])
+            k += 1
+        }
+        let values = convert(other.assemble_from(from, inner, shape, folder, at, wanted, level + 1, mut left)?, from.datatype, ds.datatype)?
+        copy_box(values, n, Vec.filled(n.len(), 0u64), mut out, count, [low[i] - start[i] for i in 0..n.len()], n, size)
+        return
+    }
+    // Otherwise the elements of both sides are matched one by one, in order.
+    let values = convert(other.assemble_from(from, inner, shape, folder, Vec.filled(shape.len(), 0u64), shape, level + 1, mut left)?, from.datatype, ds.datatype)?
+    let a: Vec<u64> = Vec.filled(source.len(), 0)
+    let b: Vec<u64> = Vec.filled(target.len(), 0)
+    loop {
+        let read: u64 = 0
+        for i in 0..source.len() { read = read * shape[i] + position(source[i], a[i]) }
+        let write: u64 = 0
+        let inside = true
+        for i in 0..target.len() {
+            let p = position(target[i], b[i])
+            if p < start[i] || p - start[i] >= count[i] { inside = false; break }
+            write = write * count[i] + p - start[i]
+        }
+        if inside { let _ = std.slice.copy_bytes(mut out[write * size..write * size + size], values[read * size..read * size + size]) }
+        let more = advance(mut a, sizes)
+        let _ = advance(mut b, spans)
+        if !more { return }
+    }
+}
+
+/// Moves to the next position in row-major order, or returns false after the last.
+priv fn advance(mut at: [u64], sizes: [u64]) -> bool {
+    let i = at.len()
+    while i > 0 {
+        i -= 1
+        at[i] += 1
+        if at[i] < sizes[i] { return true }
+        at[i] = 0
+    }
+    false
+}
+
+priv fn position(s: Steps, i: u64) -> u64 { s.start + i / s.block * s.stride + i % s.block }
+
+priv fn is_box(steps: [Steps]) -> bool {
+    for s in steps { if s.total > s.block && s.stride != s.block { return false } }
+    true
+}
+
+priv fn squeezed(xs: [u64]) -> Vec<u64> { [x for x in xs if x != 1] }
+
+/// Checks a selection against the dataset it is for. Without one, everything is used.
+priv fn steps_for(given: Option<Vec<Steps>>, dims: [u64]) -> Vec<Steps> fails { Error } {
+    let .Some(steps) = given else { return [Steps { start: 0, stride: 1, block: std.num.max(n, 1), total: n } for n in dims] }
+    if steps.len() != dims.len() { fail Error.Corrupt { at: 0 } }
+    for i in 0..dims.len() {
+        let s = steps[i]
+        if s.total == 0 { continue }
+        if s.block == 0 || (s.total > s.block && s.stride < s.block) { fail Error.Corrupt { at: 0 } }
+        if s.end()? > dims[i] { fail Error.Unsupported { feature: .VirtualDataset } }
+    }
+    steps.clone()
+}
+
+priv fn mappings(d: [u8], ds: Dataset) -> Vec<Mapping> fails { Error } {
+    let .Virtual { at: first, size } = ds.layout else { return [] }
+    if size == 0 { return [] }
+    let version = uint(d, first, 1)?
+    if version > 1 { fail Error.Unsupported { feature: .VirtualDataset } }
+    if size < 13 { fail Error.Corrupt { at: first } }
+    verify(d, first, b"", size - 4)?
+    let at = first + 9
+    let out: Vec<Mapping> = []
+    for i in 0..uint(d, first + 1, 8)? {
+        // Version 1 can refer to the names of an earlier mapping instead of repeating them.
+        let flags = if version == 1 { uint(d, at, 1)? } else { 0u64 }
+        if flags > 7 { fail Error.Corrupt { at } }
+        at += version
+        let file = if flags & 4 != 0 { "." } else if flags & 1 != 0 { out[earlier(d, i, mut at)?].file.clone() } else { read_name(d, mut at)? }
+        let path = if flags & 2 != 0 { out[earlier(d, i, mut at)?].path.clone() } else { read_name(d, mut at)? }
+        let from = read_selection(d, mut at)?
+        let to = read_selection(d, mut at)?
+        out.push(Mapping { file, path, from, to })
+    }
+    out
+}
+
+priv fn read_name(d: [u8], mut at: u64) -> str fails { Error } {
+    let name = until_nul(span(d, at, d.len() - at)?)
+    // As long as a path can be. Many mappings can share one name, so longer ones could fill the memory.
+    if name.len() > 4096 { fail Error.TooLarge }
+    at += name.len() + 1
+    name_of(name)
+}
+
+/// Reads the number of a mapping before mapping `i`.
+priv fn earlier(d: [u8], i: u64, mut at: u64) -> u64 fails { Error } {
+    let n = uint(d, at, 8)?
+    if n >= i { fail Error.Corrupt { at } }
+    at += 8
+    n
+}
+
+/// Reads a selection and moves `at` past it. `.None` selects everything.
+priv fn read_selection(d: [u8], mut at: u64) -> Option<Vec<Steps>> fails { Error } {
+    let kind = uint(d, at, 4)?
+    let version = uint(d, at + 4, 4)?
+    if kind == 3 { at += 16; return .None }
+    if kind == 0 { at += 16; return .Some([]) }
+    if kind != 2 || version == 0 || version > 3 { fail Error.Unsupported { feature: .VirtualDataset } }
+    let regular = version > 1 && uint(d, at + 8, 1)? & 1 == 1
+    let width: u64 = match version { 1 => 4, 2 => 8, _ => uint(d, at + 9, 1)? }
+    if width != 2 && width != 4 && width != 8 { fail Error.Corrupt { at } }
+    at += match version { 1 => 16u64, 2 => 13, _ => 10 }
+    let rank = uint(d, at, 4)?
+    at += 4
+    if rank > 32 { fail Error.Corrupt { at } }
+    let unlimited = if width == 8 { std.u64.MAX } else { (1u64 << (8 * width)) - 1 }
+    let out: Vec<Steps> = []
+    if regular {
+        for _ in 0..rank {
+            let (start, stride, count, block) = (uint(d, at, width)?, uint(d, at + width, width)?, uint(d, at + 2 * width, width)?, uint(d, at + 3 * width, width)?)
+            if block == unlimited { block = UNLIMITED }
+            let total = if count == unlimited || block == UNLIMITED { UNLIMITED } else { times(count, block)? }
+            out.push(Steps { start, stride, block, total })
+            at += 4 * width
+        }
+        return .Some(out)
+    }
+    let blocks = uint(d, at, width)?
+    at += width
+    let list = at
+    let one = 2 * rank * width
+    let _ = span(d, list, times(blocks, one)?)?
+    at += blocks * one
+    if blocks == 0 || rank == 0 { return .Some([]) }
+    // Older versions list the blocks of a regular selection. They are in row-major order, so the last
+    // one is at the far corner, and the second along a dimension is the first that starts later.
+    let across: Vec<u64> = []
+    for i in 0..rank {
+        let (low, high) = (uint(d, list + i * width, width)?, uint(d, list + (rank + i) * width, width)?)
+        let last = uint(d, list + (blocks - 1) * one + i * width, width)?
+        if high < low || last < low || high == std.u64.MAX { fail Error.Corrupt { at: list } }
+        let block = high - low + 1
+        let stride: u64 = 1
+        let count: u64 = 1
+        if last > low {
+            let k: u64 = 1
+            while uint(d, list + k * one + i * width, width)? == low { k += 1 }
+            let next = uint(d, list + k * one + i * width, width)?
+            if next < low { fail Error.Unsupported { feature: .VirtualDataset } }
+            stride = next - low
+            count = plus((last - low) / stride, 1)?
+        }
+        out.push(Steps { start: low, stride, block, total: times(count, block)? })
+        across.push(count)
+    }
+    // A selection that isn't regular has a block that is somewhere else.
+    if product(across)? != blocks { fail Error.Unsupported { feature: .VirtualDataset } }
+    let place: Vec<u64> = Vec.filled(rank, 0)
+    for k in 0..blocks {
+        for i in 0..rank {
+            let low = out[i].start + place[i] * out[i].stride
+            let (first, last) = (uint(d, list + k * one + i * width, width)?, uint(d, list + k * one + (rank + i) * width, width)?)
+            if first != low || last != plus(low, out[i].block - 1)? { fail Error.Unsupported { feature: .VirtualDataset } }
+        }
+        let _ = advance(mut place, across)
+    }
+    .Some(out)
+}
+
+/// Converts numbers between types. Numbers that don't fit become the nearest one that does.
+priv fn convert(move bytes: Vec<u8>, from: Datatype, to: Datatype) -> Vec<u8> fails { Error } {
+    if from == to { return bytes }
+    let (size, width) = (from.size(), to.size())
+    let n = bytes.len() / size
+    let out: Vec<u8> = Vec.filled(times(n, width)?, 0)
+    for i in 0..n {
+        let d = bytes[i * size..(i + 1) * size]
+        let v: u64 = match (from, to) {
+            (.Int { signed, big_endian, bits, .. }, .Int { signed: also, bits: room, .. }) => {
+                let x = integer(d, size, big_endian, bits, signed)
+                let negative = signed && x >> 63 == 1
+                let top = if also { (1u64 << (room.count - 1)) - 1 } else { std.u64.MAX >> (64 - room.count) }
+                if negative { if also { std.num.max(x.to_i64(), -1i64 - top.to_i64()).to_u64() } else { 0u64 } } else { std.num.min(x, top) }
+            }
+            (.Int { signed, big_endian, bits, .. }, .Float { .. }) => {
+                let x = integer(d, size, big_endian, bits, signed)
+                // Going through 64 bits would round twice.
+                if width == 4 {
+                    std.f32.to_bits(if signed { x.to_i64().to_f32() } else { x.to_f32() }).to_u64()
+                } else {
+                    float_bits(if signed { x.to_i64().to_f64() } else { x.to_f64() }, width)?
+                }
+            }
+            (.Float { big_endian, format, .. }, .Float { .. }) => float_bits(real(word64(d, size, big_endian), format), width)?,
+            _ => fail Error.Unsupported { feature: .VirtualDataset },
+        }
+        let swapped = match to { .Int { big_endian, .. } | .Float { big_endian, .. } => big_endian, _ => false }
+        put(mut out, i * width, width, swapped, v)
+    }
+    out
+}
+
+priv fn float_bits(v: f64, width: u64) -> u64 fails { Error } {
+    match width { 4 => std.f32.to_bits(v.to_f32()).to_u64(), 8 => std.f64.to_bits(v), _ => fail Error.Unsupported { feature: .VirtualDataset } }
+}

@@ -1,0 +1,14 @@
+dataset	/mixed	[8, 6]	3623658623
+dataset	/moved	[5, 8]	2292408056
+dataset	/narrow	[5, 5, 8]	4138850052
+dataset	/same	[6, 10]	1583305760
+dataset	/stack	[5, 5, 8]	3006970178
+dataset	/through_link	[5, 8]	2292408056
+dataset	/woven	[20, 4]	106595565
+link	/	mixed
+link	/	moved
+link	/	narrow
+link	/	same
+link	/	stack
+link	/	through_link
+link	/	woven

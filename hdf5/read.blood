@@ -1,0 +1,141 @@
+/// Reading a dataset's values, or a part of them.
+namespace hdf5
+
+/// Reads all values of a dataset.
+pub fn File.read(f: File, ds: Dataset) -> Array fails { Error } { f.read_slice(ds, Vec.filled(ds.dims.len(), 0u64), ds.dims)? }
+
+/// Reads a box of values: `count` along each dimension, from `start` on. Only the chunks it touches
+/// are unpacked.
+pub fn File.read_slice(f: File, ds: Dataset, start: [u64], count: [u64]) -> Array fails { Error } {
+    if ds.null { return make_array(f, ds.datatype, [], true, [])? }
+    let bytes = read_region(f, ds, start, count)?
+    make_array(f, ds.datatype, count, false, bytes)?
+}
+
+priv fn check_size(f: File, dims: [u64], size: u64) -> u64 fails { Error } {
+    let n = times(product(dims)?, size)?
+    if n > f.max_bytes { fail Error.TooLarge }
+    n
+}
+
+priv fn check_box(dims: [u64], start: [u64], count: [u64]) fails { Error } {
+    if start.len() != dims.len() || count.len() != dims.len() { fail Error.Invalid }
+    for i in 0..dims.len() { if start[i] > dims[i] || count[i] > dims[i] - start[i] { fail Error.Invalid } }
+}
+
+/// `n` bytes that repeat the fill value.
+priv fn filled(n: u64, fill: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let zero = true
+    for b in fill { if b != 0 { zero = false } }
+    if !zero { for i in 0..n { out[i] = fill[i % fill.len()] } }
+    out
+}
+
+/// Reads the stored bytes of a box.
+priv fn read_region(f: File, ds: Dataset, start: [u64], count: [u64]) -> Vec<u8> fails { Error } {
+    let d = f.bytes
+    let size = ds.datatype.size()
+    check_box(ds.dims, start, count)?
+    let total = check_size(f, count, size)?
+    match ds.layout {
+        .Compact { at, size: stored } => {
+            if stored < ds.len() * size { fail Error.Corrupt { at } }
+            let out: Vec<u8> = Vec.filled(total, 0)
+            copy_box(span(d, at, ds.len() * size)?, ds.dims, start, mut out, count, Vec.filled(count.len(), 0u64), count, size)
+            out
+        }
+        .Contiguous { at: .Some(at) } => {
+            let out: Vec<u8> = Vec.filled(total, 0)
+            copy_box(span(d, at, ds.len() * size)?, ds.dims, start, mut out, count, Vec.filled(count.len(), 0u64), count, size)
+            out
+        }
+        .Contiguous { at: .None } => filled(total, ds.fill),
+        .Chunked { chunk } => {
+            if total == 0 { return [] }
+            if ds.chunks.is_empty() { return filled(total, ds.fill) }
+            let raw = check_size(f, chunk, size)?
+            let rank = chunk.len()
+            // One chunk is often exactly what was asked for.
+            let exact = true
+            for i in 0..rank { if start[i] % chunk[i] != 0 || count[i] != chunk[i] { exact = false } }
+            let out: Vec<u8> = if exact { [] } else { filled(total, ds.fill) }
+            // Visit each chunk that the box touches.
+            let first = [start[i] / chunk[i] for i in 0..rank]
+            let last = [(start[i] + count[i] - 1) / chunk[i] for i in 0..rank]
+            let place = first.clone()
+            loop {
+                let number: u64 = 0
+                for i in 0..rank { number = number * div_up(ds.dims[i], chunk[i]) + place[i] }
+                if find_chunk(ds.chunks, number) is .Some(c) {
+                    let values = unfilter(span(d, c.at, c.size)?, ds.filters, c.skipped, raw, c.at)?
+                    if exact { return values }
+                    // Where the box and the chunk meet, in the chunk and in the box.
+                    let from: Vec<u64> = []
+                    let to: Vec<u64> = []
+                    let n: Vec<u64> = []
+                    for i in 0..rank {
+                        let origin = place[i] * chunk[i]
+                        let low = std.num.max(origin, start[i])
+                        let high = std.num.min(plus(origin, chunk[i])?, start[i] + count[i])
+                        from.push(low - origin)
+                        to.push(low - start[i])
+                        n.push(high - low)
+                    }
+                    copy_box(values, chunk, from, mut out, count, to, n, size)
+                }
+                let i = rank
+                while i > 0 {
+                    i -= 1
+                    if place[i] < last[i] { place[i] += 1; break }
+                    place[i] = first[i]
+                    if i == 0 { return if exact { filled(total, ds.fill) } else { out } }
+                }
+            }
+            out
+        }
+        .Virtual { .. } => fail Error.Unsupported { feature: .VirtualDataset },
+        .External => fail Error.Unsupported { feature: .ExternalStorage },
+    }
+}
+
+priv fn find_chunk(chunks: [Chunk], number: u64) -> Option<Chunk> {
+    let (low, high) = (0u64, chunks.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if chunks[mid].number < number { low = mid + 1 } else { high = mid }
+    }
+    if low < chunks.len() && chunks[low].number == number { .Some(chunks[low]) } else { .None }
+}
+
+/// Copies a box of `n` elements along each dimension between two row-major arrays. Both arrays
+/// hold the whole box.
+priv fn copy_box(from: [u8], from_dims: [u64], from_at: [u64], mut to: [u8], to_dims: [u64], to_at: [u64], n: [u64], size: u64) {
+    for x in n { if x == 0 { return } }
+    // Rows that fill both arrays can be copied together.
+    let run = size
+    let outer = n.len()
+    while outer > 0 {
+        outer -= 1
+        run *= n[outer]
+        if n[outer] != from_dims[outer] || n[outer] != to_dims[outer] { break }
+    }
+    let place: Vec<u64> = Vec.filled(outer, 0)
+    loop {
+        let (a, b) = (0u64, 0u64)
+        for i in 0..n.len() {
+            let p = if i < outer { place[i] } else { 0u64 }
+            a = a * from_dims[i] + from_at[i] + p
+            b = b * to_dims[i] + to_at[i] + p
+        }
+        let _ = std.slice.copy_bytes(mut to[b * size..b * size + run], from[a * size..a * size + run])
+        let i = outer
+        loop {
+            if i == 0 { return }
+            i -= 1
+            place[i] += 1
+            if place[i] < n[i] { break }
+            place[i] = 0
+        }
+    }
+}

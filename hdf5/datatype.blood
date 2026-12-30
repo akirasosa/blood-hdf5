@@ -1,0 +1,308 @@
+/// Datatypes: what one element of a dataset or attribute is.
+namespace hdf5
+
+@derive(Eq, Show)
+pub enum Datatype {
+    Int { size: u64, signed: bool, big_endian: bool, bits: Bits },
+    Float { size: u64, big_endian: bool, format: FloatFormat },
+    /// Text in a fixed number of bytes.
+    Text { size: u64, padding: Padding, utf8: bool },
+    /// Text whose length differs between elements.
+    VarText { utf8: bool },
+    /// A list whose length differs between elements.
+    Sequence { of: Box<Datatype> },
+    Compound { size: u64, fields: Vec<Field> },
+    /// Named integers. h5py stores `bool` as one with the names `FALSE` and `TRUE`.
+    Enum { of: Box<Datatype>, members: Vec<Member> },
+    Array { of: Box<Datatype>, dims: Vec<u64> },
+    Opaque { size: u64, tag: str },
+    /// Bits without a numeric meaning.
+    Bitfield { size: u64, big_endian: bool, bits: Bits },
+    /// Points to an object, or a region of a dataset, in the same file.
+    Reference { size: u64, kind: u64 },
+    /// A type whose elements can only be read as bytes.
+    Other { size: u64, class: u64 },
+}
+
+/// Which bits of an element hold its value.
+@derive(Eq, Show, Copy)
+pub struct Bits { pub offset: u64, pub count: u64 }
+
+/// Where the parts of a floating-point number are, counted in bits from the lowest.
+@derive(Eq, Show, Copy)
+pub struct FloatFormat {
+    pub sign: u64
+    pub exponent: Bits
+    pub mantissa: Bits
+    pub bias: u64
+    /// Whether the mantissa's highest bit is 1 and left out, as in IEEE 754.
+    pub implied: bool
+}
+
+@derive(Eq, Show, Copy)
+pub enum Padding { NulTerminated, NulPadded, SpacePadded }
+
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub offset: u64, pub datatype: Datatype }
+
+@derive(Eq, Show)
+pub struct Member { pub name: str, pub value: i64 }
+
+priv const FORMAT_16: FloatFormat = FloatFormat { sign: 15, exponent: Bits { offset: 10, count: 5 }, mantissa: Bits { offset: 0, count: 10 }, bias: 15, implied: true }
+priv const FORMAT_32: FloatFormat = FloatFormat { sign: 31, exponent: Bits { offset: 23, count: 8 }, mantissa: Bits { offset: 0, count: 23 }, bias: 127, implied: true }
+priv const FORMAT_64: FloatFormat = FloatFormat { sign: 63, exponent: Bits { offset: 52, count: 11 }, mantissa: Bits { offset: 0, count: 52 }, bias: 1023, implied: true }
+
+/// A little-endian integer of 1 to 8 bytes.
+pub fn Datatype.int(size: u64, signed: bool) -> Datatype requires size > 0 && size <= 8 { .Int { size, signed, big_endian: false, bits: Bits { offset: 0, count: 8 * size } } }
+
+/// A little-endian IEEE 754 number of 2, 4 or 8 bytes.
+pub fn Datatype.float(size: u64) -> Datatype requires size == 2 || size == 4 || size == 8 {
+    .Float { size, big_endian: false, format: if size == 2 { FORMAT_16 } else if size == 4 { FORMAT_32 } else { FORMAT_64 } }
+}
+
+/// The way h5py stores `bool`.
+pub fn Datatype.boolean() -> Datatype {
+    .Enum { of: Box.new(Datatype.int(1, true)), members: [Member { name: "FALSE", value: 0 }, Member { name: "TRUE", value: 1 }] }
+}
+
+/// The size of one element in the file, in bytes.
+pub fn Datatype.size(t: Datatype) -> u64 {
+    match t {
+        .Int { size, .. } | .Float { size, .. } | .Text { size, .. } | .Compound { size, .. } | .Opaque { size, .. } | .Bitfield { size, .. } | .Reference { size, .. } | .Other { size, .. } => size,
+        // A length, the address of a heap, and a number in it.
+        .VarText { .. } | .Sequence { .. } => 16,
+        .Enum { of, .. } => of.view().size(),
+        .Array { of, dims } => {
+            let n = of.view().size()
+            for x in dims { n *= x }
+            n
+        }
+    }
+}
+
+/// Whether elements have, or hold, values of variable length.
+pub fn Datatype.is_variable(t: Datatype) -> bool {
+    match t {
+        .VarText { .. } | .Sequence { .. } => true,
+        .Array { of, .. } => of.view().is_variable(),
+        .Compound { fields, .. } => {
+            for f in fields { if f.datatype.is_variable() { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The deepest nesting that is read, so that a damaged type can't exhaust the stack.
+priv const MAX_DEPTH: u64 = 32
+
+/// The largest size that a type can have in a file.
+priv const MAX_SIZE: u64 = 0xffff_ffff
+
+priv fn read_datatype(d: [u8], at: u64) -> Datatype fails { Error } {
+    let t = nested(d, at, 0)?.0
+    if !t.is_valid() { fail Error.Corrupt { at } }
+    t
+}
+
+/// Whether the parts of a type fit in it and don't overlap. Code that reads and
+/// writes elements relies on this and doesn't check again.
+pub fn Datatype.is_valid(t: Datatype) -> bool { valid(t, 0) }
+
+priv fn valid(t: Datatype, depth: u64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    match t {
+        .Int { size, bits, .. } => size <= 8 && bits_fit(bits, size) && bits.count > 0,
+        .Float { size, format, .. } => size <= 8 && is_readable(format, size),
+        .Bitfield { size, bits, .. } => size > 0 && size <= MAX_SIZE && bits_fit(bits, size) && bits.count > 0,
+        .Text { size, .. } | .Opaque { size, .. } | .Reference { size, .. } | .Other { size, .. } => size > 0 && size <= MAX_SIZE,
+        .VarText { .. } => true,
+        .Sequence { of } => valid(of.view(), depth + 1),
+        .Enum { of, .. } => of.view() is .Int { .. } && valid(of.view(), depth + 1),
+        .Array { of, dims } => {
+            if !valid(of.view(), depth + 1) || dims.is_empty() { return false }
+            let n = of.view().size()
+            for x in dims { if x == 0 || x > MAX_SIZE / n { return false } else { n *= x } }
+            true
+        }
+        .Compound { size, fields } => {
+            if fields.is_empty() || size > MAX_SIZE { return false }
+            let ends: Vec<(u64, u64)> = []
+            for f in fields {
+                if !valid(f.datatype, depth + 1) || f.offset > size || f.datatype.size() > size - f.offset { return false }
+                ends.push((f.offset, f.offset + f.datatype.size()))
+            }
+            ends.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+            for i in 1..ends.len() { if ends[i].0 < ends[i - 1].1 { return false } }
+            true
+        }
+    }
+}
+
+/// Whether a floating-point format fits in `size` bytes, and its values can be converted.
+priv fn is_readable(f: FloatFormat, size: u64) -> bool {
+    if f.sign >= 8 * size || !bits_fit(f.exponent, size) || !bits_fit(f.mantissa, size) { return false }
+    f.exponent.count > 0 && f.exponent.count <= 20 && f.mantissa.count > 0 && f.mantissa.count < 64
+}
+
+priv fn bits_fit(b: Bits, size: u64) -> bool { b.offset <= 8 * size && b.count <= 8 * size - b.offset }
+
+/// Reads the type at `at`, and returns where it ends.
+priv fn nested(d: [u8], at: u64, depth: u64) -> (Datatype, u64) fails { Error } {
+    if depth > MAX_DEPTH { fail Error.Corrupt { at } }
+    let head = uint(d, at, 1)?
+    let (class, version) = (head & 15, head >> 4)
+    let bits = uint(d, at + 1, 3)?
+    let size = uint(d, at + 4, 4)?
+    if size == 0 || version == 0 || version > 5 { fail Error.Corrupt { at } }
+    let body = at + 8
+    match class {
+        0 => {
+            let used = Bits { offset: uint(d, body, 2)?, count: uint(d, body + 2, 2)? }
+            if used.count == 0 || used.offset + used.count > 8 * size { fail Error.Corrupt { at } }
+            let t: Datatype = if size > 8 { .Other { size, class } } else { .Int { size, signed: bits & 8 != 0, big_endian: bits & 1 != 0, bits: used } }
+            (t, body + 4)
+        }
+        1 => {
+            let format = FloatFormat {
+                sign: (bits >> 8) & 255,
+                exponent: Bits { offset: uint(d, body + 4, 1)?, count: uint(d, body + 5, 1)? },
+                mantissa: Bits { offset: uint(d, body + 6, 1)?, count: uint(d, body + 7, 1)? },
+                bias: uint(d, body + 8, 4)?,
+                implied: (bits >> 4) & 3 == 2,
+            }
+            // Bit 6 marks the byte order of VAX computers.
+            let known = size <= 8 && bits & 64 == 0 && is_readable(format, size)
+            (if !known { Datatype.Other { size, class } } else { Datatype.Float { size, big_endian: bits & 1 != 0, format } }, body + 12)
+        }
+        3 => {
+            let padding = match bits & 15 { 0 => Padding.NulTerminated, 1 => Padding.NulPadded, 2 => Padding.SpacePadded, _ => fail Error.Corrupt { at } }
+            (Datatype.Text { size, padding, utf8: (bits >> 4) & 15 == 1 }, body)
+        }
+        4 => {
+            let used = Bits { offset: uint(d, body, 2)?, count: uint(d, body + 2, 2)? }
+            if used.count == 0 || used.offset + used.count > 8 * size { fail Error.Corrupt { at } }
+            (Datatype.Bitfield { size, big_endian: bits & 1 != 0, bits: used }, body + 4)
+        }
+        5 => {
+            let room = bits & 255
+            (Datatype.Opaque { size, tag: name_of(until_nul(span(d, body, room)?)) }, body + room)
+        }
+        6 => compound(d, body, size, bits & 0xffff, version, depth)?,
+        7 => (Datatype.Reference { size, kind: bits & 15 }, body),
+        8 => {
+            let (of, next) = nested(d, body, depth + 1)?
+            let .Int { signed, big_endian, .. } = of else { return (Datatype.Other { size, class }, next) }
+            if of.size() != size { fail Error.Corrupt { at } }
+            let names: Vec<str> = []
+            for _ in 0..bits & 0xffff {
+                let name = until_nul(span(d, next, d.len() - next)?)
+                names.push(name_of(name))
+                next += if version < 3 { pad8(name.len() + 1) } else { name.len() + 1 }
+            }
+            let members: Vec<Member> = []
+            for name in names {
+                let raw = integer(span(d, next, size)?, size, big_endian, Bits { offset: 0, count: 8 * size }, signed)
+                members.push(Member { name: name.clone(), value: raw.to_i64() })
+                next += size
+            }
+            (Datatype.Enum { of: Box.new(of), members }, next)
+        }
+        9 => {
+            if size != 16 { fail Error.Corrupt { at } }
+            let (of, next) = nested(d, body, depth + 1)?
+            if bits & 15 == 1 { (Datatype.VarText { utf8: (bits >> 8) & 15 == 1 }, next) } else { (Datatype.Sequence { of: Box.new(of) }, next) }
+        }
+        10 => {
+            let rank = uint(d, body, 1)?
+            let first = body + (if version < 3 { 4u64 } else { 1u64 })
+            let dims: Vec<u64> = []
+            for i in 0..rank { dims.push(uint(d, first + 4 * i, 4)?) }
+            if dims.contains(0) { fail Error.Corrupt { at } }
+            // Older versions also stored an order for the dimensions, which was never used.
+            let (of, next) = nested(d, first + rank * (if version < 3 { 8u64 } else { 4u64 }), depth + 1)?
+            if times(product(dims)?, of.size())? != size { fail Error.Corrupt { at } }
+            (Datatype.Array { of: Box.new(of), dims }, next)
+        }
+        11 => {
+            // A complex number, given the fields that h5py uses for one.
+            let (of, next) = nested(d, body, depth + 1)?
+            // A complex number of anything else would double the type at each level.
+            if !(of is .Float { .. } || of is .Other { class: 1, .. }) || 2 * of.size() != size { fail Error.Corrupt { at } }
+            let half = of.size()
+            (Datatype.Compound { size, fields: [Field { name: "r", offset: 0, datatype: of.clone() }, Field { name: "i", offset: half, datatype: of }] }, next)
+        }
+        // Times, whose meaning the specification leaves open.
+        2 => (Datatype.Other { size, class }, body + 2),
+        // The length of an unknown class's description isn't known either.
+        _ => (Datatype.Other { size, class }, body),
+    }
+}
+
+priv fn compound(d: [u8], body: u64, size: u64, count: u64, version: u64, depth: u64) -> (Datatype, u64) fails { Error } {
+    let fields: Vec<Field> = []
+    let at = body
+    for _ in 0..count {
+        let start = at
+        let name = until_nul(span(d, at, d.len() - at)?)
+        at += if version < 3 { pad8(name.len() + 1) } else { name.len() + 1 }
+        let width = if version < 3 { 4u64 } else { width_for(size) }
+        let offset = uint(d, at, width)?
+        at += width
+        // The first version could make any field an array.
+        let dims: Vec<u64> = []
+        if version == 1 {
+            for i in 0..uint(d, at, 1)? {
+                if i == 4 { fail Error.Corrupt { at } }
+                dims.push(uint(d, at + 12 + 4 * i, 4)?)
+            }
+            if dims.contains(0) { fail Error.Corrupt { at } }
+            at += 28
+        }
+        let (of, next) = nested(d, at, depth + 1)?
+        at = next
+        let room = times(product(dims)?, of.size())?
+        if offset > size || room > size - offset { fail Error.Corrupt { at: start } }
+        fields.push(Field { name: name_of(name), offset, datatype: if dims.is_empty() { of } else { .Array { of: Box.new(of), dims } } })
+    }
+    (Datatype.Compound { size, fields }, at)
+}
+
+/// Reads the bits of an integer, extending the sign to 64 bits if it has one. `d` holds at least
+/// `size` bytes, and `size` is at most 8.
+@inline priv fn integer(d: [u8], size: u64, big_endian: bool, bits: Bits, signed: bool) -> u64 {
+    let v = word64(d, size, big_endian) >> bits.offset
+    if bits.count >= 64 { return v }
+    let unused = 64 - bits.count
+    if signed { ((v << unused).to_i64() >> unused.to_i64()).to_u64() } else { (v << unused) >> unused }
+}
+
+@inline priv fn word64(d: [u8], size: u64, big_endian: bool) -> u64 {
+    let v: u64 = 0
+    if big_endian {
+        for i in 0..size { v = (v << 8) | d[i].to_u64() }
+    } else {
+        for i in 0..size { v = v | (d[i].to_u64() << (8 * i)) }
+    }
+    v
+}
+
+/// Works out the value of a floating-point number in any format up to 64 bits.
+priv fn real(v: u64, f: FloatFormat) -> f64 {
+    if f == FORMAT_64 { return std.f64.from_bits(v) }
+    if f == FORMAT_32 { return std.f32.from_bits(v.to_u32()).to_f64() }
+    if f == FORMAT_16 { return std.f16.to_f64(std.f16.from_bits(v.to_u16())) }
+    let mantissa = (v >> f.mantissa.offset) & ((1u64 << f.mantissa.count) - 1)
+    let exponent = (v >> f.exponent.offset) & ((1u64 << f.exponent.count) - 1)
+    let top = (1u64 << f.exponent.count) - 1
+    let size: f64 = if f.implied && exponent == top {
+        if mantissa == 0 { std.f64.INFINITY } else { std.f64.NAN }
+    } else {
+        // Without an implied bit, the mantissa is a plain fraction below 1.
+        let fraction = mantissa.to_f64() / (1u64 << f.mantissa.count).to_f64()
+        let subnormal = !f.implied || exponent == 0
+        let power = exponent.to_i64() - f.bias.to_i64() + (if f.implied && exponent == 0 { 1i64 } else { 0i64 })
+        (if subnormal { fraction } else { 1.0 + fraction }) * std.f64.pow(2.0, power.to_f64())
+    }
+    if (v >> f.sign) & 1 == 1 { -size } else { size }
+}

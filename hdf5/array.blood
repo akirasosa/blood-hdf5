@@ -1,0 +1,380 @@
+/// Values that were read, and converting them to Blood types.
+namespace hdf5
+
+/// The values of a dataset, a part of one, or an attribute.
+pub struct Array {
+    pub datatype: Datatype
+    /// The shape. A single value has no dimensions.
+    pub dims: Vec<u64>
+    /// Whether there are no values, and not even a shape. h5py calls this `Empty`.
+    pub null: bool
+    /// The elements in row-major order, as stored. Values of variable length are
+    /// kept elsewhere, and only referred to here: [[Array.texts]] and [[Array.sequences]] read them.
+    pub bytes: Vec<u8>
+    /// The values of variable length.
+    priv heap: Vec<Vec<u8>>
+}
+
+/// An array type's own dimensions become the last ones of the values, as in h5py.
+priv fn build_array(move datatype: Datatype, move dims: Vec<u64>, null: bool, move bytes: Vec<u8>, move heap: Vec<Vec<u8>>) -> Array {
+    let (t, shape) = (datatype, dims)
+    while t is .Array { of, dims: inner } {
+        for n in inner { shape.push(n) }
+        let next = of.view().to_owned()
+        t = next
+    }
+    Array { datatype: t, dims: shape, null, bytes, heap }
+}
+
+/// Makes an array of elements that are given as bytes. The datatype must have a fixed size, and
+/// [[Datatype.is_valid]].
+pub fn Array.new(datatype: Datatype, dims: [u64], bytes: [u8]) -> Array fails { Error } {
+    if !datatype.is_valid() || datatype.is_variable() || !fits(datatype, dims, false, bytes)? { fail Error.Invalid }
+    build_array(datatype.clone(), dims.to_vec(), false, bytes.to_vec(), [])
+}
+
+/// Makes an array of numbers. The shape `[]` is for a single value.
+pub fn Array.from_values<T: Element + std.Storable>(dims: [u64], values: [T]) -> Array fails { Error } {
+    if product(dims)? != values.len() { fail Error.Invalid }
+    let t = Element.datatype<T>()
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(values.len() * t.size())
+    for i in 0..values.len() { Element.store<T>(mut bytes, values[i]) }
+    build_array(t, dims.to_vec(), false, bytes, [])
+}
+
+/// Makes an array of texts of any length. A text can't hold the character NUL.
+pub fn Array.from_texts(dims: [u64], texts: [str]) -> Array fails { Error } {
+    if product(dims)? != texts.len() { fail Error.Invalid }
+    let (bytes, heap): (Vec<u8>, Vec<Vec<u8>>) = ([], [])
+    for t in texts {
+        if t.contains("\0") { fail Error.Invalid }
+        if t.len() > 0xffff_ffff { fail Error.TooLarge }
+        bytes.push_u32_le(t.len().to_u32())
+        bytes.push_u64_le(heap.len())
+        bytes.push_u32_le(0)
+        heap.push(std.bytes.of_str(t))
+    }
+    build_array(.VarText { utf8: true }, dims.to_vec(), false, bytes, heap)
+}
+
+/// The number of elements.
+pub fn Array.len(a: Array) -> u64 { a.bytes.len() / a.datatype.size() }
+
+/// A number that [[Array.values]] can return: `bool`, `f32`, `f64`, and the integers from 8 to 64 bits.
+pub trait Element {
+    /// Converts an integer, given as its lowest 64 bits and whether it is below zero.
+    priv fn from_int(v: u64, negative: bool) -> Option<Self>
+    priv fn from_float(v: f64) -> Option<Self>
+    /// Whether [[Element.load]] reads values of this type.
+    priv fn is_native(t: Datatype) -> bool
+    priv fn load(d: [u8], at: u64) -> Self
+    priv fn store(mut out: Vec<u8>, v: Self)
+    priv fn datatype() -> Datatype
+}
+
+impl Element for u8 {
+    fn from_int(v: u64, negative: bool) -> Option<u8> { if negative || v > std.u8.MAX.to_u64() { .None } else { .Some(v.to_u8()) } }
+    fn from_float(_v: f64) -> Option<u8> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(1, false) }
+    @inline fn load(d: [u8], at: u64) -> u8 { d[at] }
+    @inline fn store(mut out: Vec<u8>, v: u8) { out.push(v) }
+    fn datatype() -> Datatype { Datatype.int(1, false) }
+}
+
+impl Element for u16 {
+    fn from_int(v: u64, negative: bool) -> Option<u16> { if negative || v > std.u16.MAX.to_u64() { .None } else { .Some(v.to_u16()) } }
+    fn from_float(_v: f64) -> Option<u16> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(2, false) }
+    @inline fn load(d: [u8], at: u64) -> u16 { std.bytes.load_u16_le(d, at) }
+    @inline fn store(mut out: Vec<u8>, v: u16) { out.push_u16_le(v) }
+    fn datatype() -> Datatype { Datatype.int(2, false) }
+}
+
+impl Element for u32 {
+    fn from_int(v: u64, negative: bool) -> Option<u32> { if negative || v > std.u32.MAX.to_u64() { .None } else { .Some(v.to_u32()) } }
+    fn from_float(_v: f64) -> Option<u32> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(4, false) }
+    @inline fn load(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+    @inline fn store(mut out: Vec<u8>, v: u32) { out.push_u32_le(v) }
+    fn datatype() -> Datatype { Datatype.int(4, false) }
+}
+
+impl Element for u64 {
+    fn from_int(v: u64, negative: bool) -> Option<u64> { if negative { .None } else { .Some(v) } }
+    fn from_float(_v: f64) -> Option<u64> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(8, false) }
+    @inline fn load(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+    @inline fn store(mut out: Vec<u8>, v: u64) { out.push_u64_le(v) }
+    fn datatype() -> Datatype { Datatype.int(8, false) }
+}
+
+impl Element for i8 {
+    fn from_int(v: u64, negative: bool) -> Option<i8> {
+        let fits = if negative { v.to_i64() >= std.i8.MIN.to_i64() } else { v <= std.i8.MAX.to_u64() }
+        if fits { .Some(v.to_i8()) } else { .None }
+    }
+    fn from_float(_v: f64) -> Option<i8> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(1, true) }
+    @inline fn load(d: [u8], at: u64) -> i8 { d[at].to_i8() }
+    @inline fn store(mut out: Vec<u8>, v: i8) { out.push(v.to_u8()) }
+    fn datatype() -> Datatype { Datatype.int(1, true) }
+}
+
+impl Element for i16 {
+    fn from_int(v: u64, negative: bool) -> Option<i16> {
+        let fits = if negative { v.to_i64() >= std.i16.MIN.to_i64() } else { v <= std.i16.MAX.to_u64() }
+        if fits { .Some(v.to_i16()) } else { .None }
+    }
+    fn from_float(_v: f64) -> Option<i16> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(2, true) }
+    @inline fn load(d: [u8], at: u64) -> i16 { std.bytes.load_i16_le(d, at) }
+    @inline fn store(mut out: Vec<u8>, v: i16) { out.push_u16_le(v.to_u16()) }
+    fn datatype() -> Datatype { Datatype.int(2, true) }
+}
+
+impl Element for i32 {
+    fn from_int(v: u64, negative: bool) -> Option<i32> {
+        let fits = if negative { v.to_i64() >= std.i32.MIN.to_i64() } else { v <= std.i32.MAX.to_u64() }
+        if fits { .Some(v.to_i32()) } else { .None }
+    }
+    fn from_float(_v: f64) -> Option<i32> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(4, true) }
+    @inline fn load(d: [u8], at: u64) -> i32 { std.bytes.load_i32_le(d, at) }
+    @inline fn store(mut out: Vec<u8>, v: i32) { out.push_u32_le(v.to_u32()) }
+    fn datatype() -> Datatype { Datatype.int(4, true) }
+}
+
+impl Element for i64 {
+    fn from_int(v: u64, negative: bool) -> Option<i64> { if !negative && v >> 63 == 1 { .None } else { .Some(v.to_i64()) } }
+    fn from_float(_v: f64) -> Option<i64> { .None }
+    fn is_native(t: Datatype) -> bool { t == Datatype.int(8, true) }
+    @inline fn load(d: [u8], at: u64) -> i64 { std.bytes.load_i64_le(d, at) }
+    @inline fn store(mut out: Vec<u8>, v: i64) { out.push_u64_le(v.to_u64()) }
+    fn datatype() -> Datatype { Datatype.int(8, true) }
+}
+
+impl Element for f32 {
+    fn from_int(v: u64, negative: bool) -> Option<f32> { .Some(if negative { v.to_i64().to_f32() } else { v.to_f32() }) }
+    fn from_float(v: f64) -> Option<f32> { .Some(v.to_f32()) }
+    fn is_native(t: Datatype) -> bool { t == Datatype.float(4) }
+    @inline fn load(d: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, at)) }
+    @inline fn store(mut out: Vec<u8>, v: f32) { out.push_u32_le(std.f32.to_bits(v)) }
+    fn datatype() -> Datatype { Datatype.float(4) }
+}
+
+impl Element for f64 {
+    fn from_int(v: u64, negative: bool) -> Option<f64> { .Some(if negative { v.to_i64().to_f64() } else { v.to_f64() }) }
+    fn from_float(v: f64) -> Option<f64> { .Some(v) }
+    fn is_native(t: Datatype) -> bool { t == Datatype.float(8) }
+    @inline fn load(d: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(d, at)) }
+    @inline fn store(mut out: Vec<u8>, v: f64) { out.push_u64_le(std.f64.to_bits(v)) }
+    fn datatype() -> Datatype { Datatype.float(8) }
+}
+
+impl Element for bool {
+    fn from_int(v: u64, _negative: bool) -> Option<bool> { if v > 1 { .None } else { .Some(v == 1) } }
+    fn from_float(_v: f64) -> Option<bool> { .None }
+    fn is_native(_t: Datatype) -> bool { false }
+    fn load(d: [u8], at: u64) -> bool { d[at] != 0 }
+    fn store(mut out: Vec<u8>, v: bool) { out.push(if v { 1u8 } else { 0u8 }) }
+    fn datatype() -> Datatype { Datatype.boolean() }
+}
+
+/// Converts the elements to numbers.
+///
+/// Integers and enums become any type they fit in, and otherwise fail with `OutOfRange`. Floats
+/// become `f32` or `f64`, rounded if needed, but never integers. Other types fail with `Mismatch`.
+pub fn Array.values<T: Element + std.Storable>(a: Array) -> Vec<T> fails { Error } {
+    let n = a.len()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    let size = a.datatype.size()
+    if Element.is_native<T>(a.datatype) {
+        for i in 0..n { out.push(Element.load<T>(a.bytes, i * size)) }
+        return out
+    }
+    let t = a.datatype.clone()
+    if t is .Enum { of, .. } { let base = of.view().to_owned(); t = base }
+    match t {
+        .Int { signed, big_endian, bits, .. } => {
+            for i in 0..n {
+                let v = integer(a.bytes[i * size..(i + 1) * size], size, big_endian, bits, signed)
+                let .Some(x) = Element.from_int<T>(v, signed && v >> 63 == 1) else { fail Error.OutOfRange }
+                out.push(x)
+            }
+        }
+        .Float { big_endian, format, .. } => {
+            for i in 0..n {
+                let .Some(x) = Element.from_float<T>(real(word64(a.bytes[i * size..(i + 1) * size], size, big_endian), format)) else { fail Error.Mismatch }
+                out.push(x)
+            }
+        }
+        _ => fail Error.Mismatch,
+    }
+    out
+}
+
+/// Converts a single element, like [[Array.values]]. Fails with `Mismatch` unless there is exactly one.
+pub fn Array.value<T: Element + std.Storable + std.Copy>(a: Array) -> T fails { Error } {
+    if a.len() != 1 { fail Error.Mismatch }
+    let all = a.values<T>()?
+    all[0].clone()
+}
+
+/// Reads text elements without their padding. Fails with `Mismatch` if the elements aren't text, or
+/// aren't UTF-8. [[Array.text_bytes]] reads text in other encodings.
+pub fn Array.texts(a: Array) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for b in a.text_bytes()? { out.push(std.bytes.to_str(b) catch { _ => fail Error.Mismatch }) }
+    out
+}
+
+/// Reads a single text element, like [[Array.texts]].
+pub fn Array.text(a: Array) -> str fails { Error } {
+    if a.len() != 1 { fail Error.Mismatch }
+    a.texts()?[0].clone()
+}
+
+/// Reads text elements as bytes, without their padding.
+pub fn Array.text_bytes(a: Array) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    match a.datatype {
+        .VarText { .. } => { for i in 0..a.len() { out.push(until_nul(a.cell(i)).to_vec()) } }
+        .Text { size, padding, .. } => {
+            for i in 0..a.len() {
+                let d = a.bytes[i * size..(i + 1) * size]
+                let end = d.len()
+                match padding {
+                    .NulTerminated => { end = until_nul(d).len() }
+                    .NulPadded => { while end > 0 && d[end - 1] == 0 { end -= 1 } }
+                    .SpacePadded => { while end > 0 && d[end - 1] == ' ' { end -= 1 } }
+                }
+                out.push(d[0..end].to_vec())
+            }
+        }
+        _ => fail Error.Mismatch,
+    }
+    out
+}
+
+/// The stored value of element `i`, which must be of variable length.
+priv fn Array.cell(a: Array, i: u64) -> [u8] from { a } {
+    let slot = std.bytes.load_u64_le(a.bytes, 16 * i + 4)
+    if slot >= a.heap.len() { return a.bytes[0..0] }
+    a.heap[slot].view_of()
+}
+
+/// Splits lists of variable length into one array for each element. Each array takes some memory of
+/// its own, which adds up when there are millions of short lists.
+pub fn Array.sequences(a: Array) -> Vec<Array> fails { Error } {
+    let .Sequence { of } = a.datatype else { fail Error.Mismatch }
+    let of = of.view()
+    let out: Vec<Array> = []
+    for i in 0..a.len() {
+        let d = a.cell(i).to_vec()
+        let heap: Vec<Vec<u8>> = []
+        let n = d.len() / of.size()
+        copy_values(of, mut d, 0, n, of.size(), a.heap, mut heap)?
+        out.push(build_array(of.to_owned(), [n], false, d, heap))
+    }
+    out
+}
+
+/// Picks one field of a compound type.
+pub fn Array.field(a: Array, name: str) -> Array fails { Error } {
+    let .Compound { size, fields } = a.datatype else { fail Error.Mismatch }
+    for f in fields {
+        if f.name != name { continue }
+        let width = f.datatype.size()
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(a.len() * width)
+        for i in 0..a.len() { bytes.push_bytes(a.bytes[i * size + f.offset..i * size + f.offset + width]) }
+        let heap: Vec<Vec<u8>> = []
+        copy_values(f.datatype, mut bytes, 0, a.len(), width, a.heap, mut heap)?
+        return build_array(f.datatype.clone(), a.dims.clone(), a.null, bytes, heap)
+    }
+    fail Error.NotFound
+}
+
+/// Moves values of variable length from the file's global heaps into an array's own.
+priv struct Gatherer { d: [u8], cols: Collections, heap: Vec<Vec<u8>>, room: u64 }
+
+/// Replaces the references of `n` elements of type `t`, which start at `first` in `bytes` and are
+/// `step` apart.
+priv fn Gatherer.gather(mut g: Gatherer, t: Datatype, mut bytes: [u8], first: u64, n: u64, step: u64) fails { Error } {
+    match t {
+        .VarText { .. } | .Sequence { .. } => {
+            let width: u64 = if t is .Sequence { of } { of.view().size() } else { 1 }
+            for i in 0..n {
+                let at = first + i * step
+                let count = std.bytes.load_u32_le(bytes, at).to_u64()
+                let heap = std.bytes.load_u64_le(bytes, at + 4)
+                let slot = UNDEFINED
+                if count != 0 && heap != 0 && heap != UNDEFINED {
+                    if heap >= g.d.len() { fail Error.Truncated }
+                    let (from, room) = find_value(mut g.cols, g.d, heap, std.bytes.load_u32_le(bytes, at + 12).to_u64())?
+                    let used = times(count, width)?
+                    if used > room { fail Error.Corrupt { at: from } }
+                    if used > g.room { fail Error.TooLarge }
+                    g.room -= used
+                    let value = span(g.d, from, used)?.to_vec()
+                    if t is .Sequence { of } && of.view().is_variable() {
+                        let inner = of.view().to_owned()
+                        g.gather(inner, mut value, 0, count, width)?
+                    }
+                    slot = g.heap.len()
+                    g.heap.push(value)
+                }
+                std.bytes.store_u64_le_slice(mut bytes, at + 4, slot)
+            }
+        }
+        .Array { of, dims } => {
+            if !of.view().is_variable() { return }
+            for i in 0..n { g.gather(of.view(), mut bytes, first + i * step, product(dims)?, of.view().size())? }
+        }
+        .Compound { fields, .. } => {
+            for k in 0..fields.len() {
+                let (of, offset) = (fields[k].datatype.clone(), fields[k].offset)
+                g.gather(of, mut bytes, first + offset, n, step)?
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Copies the values of variable length that `n` elements use from one heap to another, and points
+/// the elements to the copies.
+priv fn copy_values(t: Datatype, mut bytes: [u8], first: u64, n: u64, step: u64, from: [Vec<u8>], mut to: Vec<Vec<u8>>) fails { Error } {
+    match t {
+        .VarText { .. } | .Sequence { .. } => {
+            for i in 0..n {
+                let at = first + i * step + 4
+                let slot = std.bytes.load_u64_le(bytes, at)
+                if slot >= from.len() { continue }
+                let value = from[slot].clone()
+                if t is .Sequence { of } && of.view().is_variable() {
+                    let width = of.view().size()
+                    let count = value.len() / width
+                    copy_values(of.view(), mut value, 0, count, width, from, mut to)?
+                }
+                std.bytes.store_u64_le_slice(mut bytes, at, to.len())
+                to.push(value)
+            }
+        }
+        .Array { of, dims } => {
+            if !of.view().is_variable() { return }
+            for i in 0..n { copy_values(of.view(), mut bytes, first + i * step, product(dims)?, of.view().size(), from, mut to)? }
+        }
+        .Compound { fields, .. } => { for f in fields { copy_values(f.datatype, mut bytes, first + f.offset, n, step, from, mut to)? } }
+        _ => (),
+    }
+}
+
+/// Makes an array of the elements in `bytes`, fetching values of variable length.
+priv fn make_array(f: File, t: Datatype, dims: [u64], null: bool, move bytes: Vec<u8>) -> Array fails { Error } {
+    if !t.is_variable() { return build_array(t.clone(), dims.to_vec(), null, bytes, []) }
+    let g = Gatherer { d: f.bytes, cols: new_collections(), heap: [], room: f.max_bytes }
+    let all = bytes
+    let n = all.len() / t.size()
+    g.gather(t, mut all, 0, n, t.size())?
+    let Gatherer { heap, .. } = move g
+    build_array(t.clone(), dims.to_vec(), null, all, heap)
+}

@@ -1,0 +1,6 @@
+/// `h5`: lists, shows and extracts what is in an HDF5 file.
+Package {
+    name: "h5"
+    entry: "h5.main"
+    deps: [Dep { name: "hdf5", caps: [.Fs] }]
+}

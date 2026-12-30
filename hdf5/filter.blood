@@ -1,0 +1,175 @@
+/// Filters: the steps that compress a chunk or check it for damage.
+namespace hdf5
+
+priv const DEFLATE: u64 = 1
+priv const SHUFFLE: u64 = 2
+priv const FLETCHER32: u64 = 3
+priv const SZIP: u64 = 4
+priv const NBIT: u64 = 5
+priv const SCALE_OFFSET: u64 = 6
+priv const LZF: u64 = 32000
+priv const LZ4: u64 = 32004
+priv const BITSHUFFLE: u64 = 32008
+priv const ZSTD: u64 = 32015
+
+/// Undoes a chunk's filters, last first. The result has exactly `size` bytes.
+priv fn unfilter(stored: [u8], filters: [Filter], skipped: u64, size: u64, at: u64) -> Vec<u8> fails { Error } {
+    // Until the first filter is undone, `out` is empty and the bytes are still `stored`.
+    let out: Vec<u8> = []
+    let started = false
+    let i = filters.len()
+    while i > 0 {
+        i -= 1
+        if i >= 32 || (skipped >> i) & 1 == 1 { continue }
+        let next = undo(if started { out.view_of() } else { stored }, filters[i], size, at)?
+        out = next
+        started = true
+    }
+    if !started { out = stored.to_vec() }
+    if out.len() != size { fail Error.Corrupt { at } }
+    out
+}
+
+priv fn undo(d: [u8], f: Filter, size: u64, at: u64) -> Vec<u8> fails { Error } {
+    // Earlier steps can make a chunk slightly larger than its values.
+    let limit = plus(size, size / 8 + 1024)?
+    match f.id {
+        DEFLATE => {
+            let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.u64.MAX, size_hint: size }
+            std.compress.deflate.inflate_zlib(d, options) catch { _ => fail Error.Corrupt { at } }
+        }
+        SHUFFLE => unshuffle(d, if f.params.is_empty() { 1u64 } else { f.params[0] }),
+        FLETCHER32 => {
+            if d.len() < 4 { fail Error.Corrupt { at } }
+            let body = d[0..d.len() - 4]
+            let (sum, stored) = (fletcher32(body), std.bytes.load_u32_le(d, d.len() - 4))
+            // Before version 1.6.3 the library swapped the bytes of each half.
+            let old = ((sum & 0x00ff_00ff) << 8) | ((sum >> 8) & 0x00ff_00ff)
+            if stored != sum && stored != old { fail Error.Corrupt { at } }
+            body.to_vec()
+        }
+        SZIP => unpack_szip(d, f.params, limit, at)?,
+        NBIT => unpack_nbit(d, f.params, limit, at)?,
+        SCALE_OFFSET => unpack_scale_offset(d, f.params, limit, at)?,
+        LZF => unpack_lzf(d, limit, at)?,
+        LZ4 => unpack_lz4(d, limit, at)?,
+        BITSHUFFLE => unpack_bitshuffle(d, f.params, limit, at)?,
+        ZSTD => std.compress.zstd.decompress(d, limit) catch { _ => fail Error.Corrupt { at } },
+        _ => fail Error.Unsupported { feature: .Filter { id: f.id } },
+    }
+}
+
+/// Puts the bytes of each value back together. Shuffling stores all first bytes, then all second
+/// bytes, and so on. Bytes after the last whole value are stored as they are.
+priv fn unshuffle(d: [u8], width: u64) -> Vec<u8> {
+    if width <= 1 || width > d.len() { return d.to_vec() }
+    let n = d.len() / width
+    let out: Vec<u8> = Vec.filled(d.len(), 0)
+    if width == 2 {
+        let (a, b) = (d[0..n], d[n..2 * n])
+        for i in 0..n { out[2 * i] = a[i]; out[2 * i + 1] = b[i] }
+    } else if width == 4 {
+        let (a, b, c, e) = (d[0..n], d[n..2 * n], d[2 * n..3 * n], d[3 * n..4 * n])
+        for i in 0..n { out[4 * i] = a[i]; out[4 * i + 1] = b[i]; out[4 * i + 2] = c[i]; out[4 * i + 3] = e[i] }
+    } else {
+        for b in 0..width {
+            let from = d[b * n..(b + 1) * n]
+            for i in 0..n { out[width * i + b] = from[i] }
+        }
+    }
+    for i in n * width..d.len() { out[i] = d[i] }
+    out
+}
+
+priv fn shuffle(d: [u8], width: u64) -> Vec<u8> {
+    if width <= 1 || width > d.len() { return d.to_vec() }
+    let n = d.len() / width
+    let out: Vec<u8> = Vec.filled(d.len(), 0)
+    for b in 0..width { for i in 0..n { out[b * n + i] = d[width * i + b] } }
+    for i in n * width..d.len() { out[i] = d[i] }
+    out
+}
+
+priv fn fletcher32(d: [u8]) -> u32 {
+    let (a, b) = (0u64, 0u64)
+    let at: u64 = 0
+    while at < d.len() {
+        // As many words as can be added without overflowing 32 bits.
+        let end = std.num.min(at + 720, d.len())
+        while at + 1 < end {
+            a += (d[at].to_u64() << 8) | d[at + 1].to_u64()
+            b += a
+            at += 2
+        }
+        if at < end { a += d[at].to_u64() << 8; b += a; at += 1 }
+        a = (a & 0xffff) + (a >> 16)
+        b = (b & 0xffff) + (b >> 16)
+    }
+    a = (a & 0xffff) + (a >> 16)
+    b = (b & 0xffff) + (b >> 16)
+    ((b << 16) | a).to_u32()
+}
+
+/// Unpacks LZF, a small format of literal runs and copies of earlier bytes.
+priv fn unpack_lzf(d: [u8], size: u64, at: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    let i: u64 = 0
+    while i < d.len() {
+        let head = d[i].to_u64()
+        i += 1
+        if head < 32 {
+            let n = head + 1
+            if n > d.len() - i || n > size - out.len() { fail Error.Corrupt { at } }
+            out.push_bytes(d[i..i + n])
+            i += n
+            continue
+        }
+        let n = head >> 5
+        if n == 7 {
+            if i >= d.len() { fail Error.Corrupt { at } }
+            n += d[i].to_u64()
+            i += 1
+        }
+        if i >= d.len() { fail Error.Corrupt { at } }
+        let back = (((head & 31) << 8) | d[i].to_u64()) + 1
+        i += 1
+        n += 2
+        if back > out.len() || n > size - out.len() { fail Error.Corrupt { at } }
+        // The copy may overlap what it writes.
+        for _ in 0..n { out.push(out[out.len() - back]) }
+    }
+    out
+}
+
+/// Unpacks filter 32004: a big-endian `u64` size and `u32` block size, then blocks. Each block is a
+/// big-endian `u32` length and an LZ4 block, or the bytes themselves if LZ4 didn't shrink them.
+priv fn unpack_lz4(d: [u8], limit: u64, at: u64) -> Vec<u8> fails { Error } {
+    let total = big(d, 0, 8)?
+    if total > limit { fail Error.Corrupt { at } }
+    let block = big(d, 8, 4)?
+    if block == 0 { fail Error.Corrupt { at } }
+    let out: Vec<u8> = Vec.filled(total, 0)
+    let next: u64 = 12
+    let done: u64 = 0
+    while done < total {
+        let n = std.num.min(block, total - done)
+        let packed = span(d, next + 4, big(d, next, 4)?)?
+        if packed.len() == n {
+            let _ = std.slice.copy_bytes(mut out[done..done + n], packed)
+        } else {
+            let got = lz4.decompress_block_slice(packed, mut out[done..done + n]) catch { _ => fail Error.Corrupt { at } }
+            if got != n { fail Error.Corrupt { at } }
+        }
+        next += 4 + packed.len()
+        done += n
+    }
+    out
+}
+
+/// Reads an `n`-byte big-endian integer (`n <= 8`).
+priv fn big(d: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    if at > d.len() || n > d.len() - at { fail Error.Truncated }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | d[at + i].to_u64() }
+    v
+}

@@ -1,0 +1,11 @@
+dataset	/both_ways	[6, 6]	3513683223
+dataset	/counted	[4, 5, 8]	2326602460
+dataset	/grows	[5, 8]	1969629855
+dataset	/itself	[3, 10]	3160482835
+dataset	/woven	[10, 8]	3782952405
+link	/	both_ways
+link	/	counted
+link	/	grows
+link	/	itself
+link	/	linked -> part1.h5:/data
+link	/	woven

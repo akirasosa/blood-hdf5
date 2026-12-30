@@ -1,0 +1,226 @@
+/// Finds diffraction spots the way DIALS does by default (its "dispersion extended" threshold,
+/// then connected pixels in 3D). The algorithm follows DIALS (BSD-3-Clause, Copyright Diamond Light
+/// Source), dials/algorithms/image/threshold/local.h and dials/model/data/pixel_list.h.
+namespace spots
+
+@derive(Copy)
+pub struct Options {
+    /// Half-width of the square window that estimates the local background.
+    pub half: u64 = 3
+    pub sigma_background: f64 = 6.0
+    pub sigma_strong: f64 = 3.0
+    pub min_size: u64 = 3
+    pub max_size: u64 = 1000
+    /// Largest distance from a spot's brightest pixel to its center.
+    pub max_separation: f64 = 2.0
+}
+
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub values: Vec<u16>
+    /// Values at or above this one are gaps between modules or broken pixels.
+    pub invalid_from: u16 = std.u16.MAX
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pixel { pub frame: u64, pub at: u64, pub value: u16 }
+
+@derive(Copy, Show)
+pub struct Spot {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub counts: f64
+    pub pixels: u64
+    pub x0: u64
+    pub x1: u64
+    pub y0: u64
+    pub y1: u64
+    pub z0: u64
+    pub z1: u64
+}
+
+/// The pixels of `img` that stand out from their surroundings, in row order.
+pub fn strong_pixels(img: Image, frame: u64, o: Options) -> Vec<Pixel> requires img.values.len() == img.width * img.height && o.half > 0 {
+    let (w, h) = (img.width, img.height)
+    let state: Vec<u8> = Vec.filled(w * h, 0)
+    mark_dispersed(img, o, mut state)
+    let objects = erode(mut state, w, h, o.half - 1)
+    let out: Vec<Pixel> = []
+    for k in objects {
+        if is_strong(img, state, k, o) { out.push(Pixel { frame, at: k, value: img.values[k] }) }
+    }
+    out
+}
+
+const MASKED: u8 = 1
+/// More varied than a flat background would be.
+const DISPERSED: u8 = 2
+/// Dispersed, and so is everything around it.
+const OBJECT: u8 = 4
+
+/// Sets `MASKED` and `DISPERSED`, keeping running sums of the window's columns.
+@overflow(wrap)
+fn mark_dispersed(img: Image, o: Options, mut state: Vec<u8>) {
+    let (w, h, r) = (img.width, img.height, o.half)
+    let limit = img.invalid_from
+    let count: Vec<u32> = Vec.filled(w, 0)
+    let sum: Vec<u32> = Vec.filled(w, 0)
+    let square: Vec<u64> = Vec.filled(w, 0)
+    let side = 2 * r + 1
+    // Multiplied in the order DIALS does, so that rounding agrees.
+    let bound: Vec<f64> = []
+    for m in 0..side * side + 1 {
+        bound.push(if m < 2 { 0.0 } else { std.f64.sqrt((2 * (m - 1)).to_f64()) })
+    }
+    for y in 0..std.num.min(r, h) { add_row(img.values.view_of()[y * w..(y + 1) * w], limit, mut count, mut sum, mut square) }
+    for y in 0..h {
+        if y + r < h { add_row(img.values.view_of()[(y + r) * w..(y + r + 1) * w], limit, mut count, mut sum, mut square) }
+        if y > r { drop_row(img.values.view_of()[(y - r - 1) * w..(y - r) * w], limit, mut count, mut sum, mut square) }
+        let row: [u16] = img.values.view_of()[y * w..(y + 1) * w]
+        let marks: [u8] = state.items.slice_mut(y * w, (y + 1) * w)
+        let (m, x, q) = (0u64, 0u64, 0u64)
+        for i in 0..std.num.min(r, w) { m += count[i].to_u64(); x += sum[i].to_u64(); q += square[i] }
+        for i in 0..w {
+            if i + r < w { m += count[i + r].to_u64(); x += sum[i + r].to_u64(); q += square[i + r] }
+            if i > r { let j = i - r - 1; m -= count[j].to_u64(); x -= sum[j].to_u64(); q -= square[j] }
+            if row[i] >= limit { marks[i] = MASKED | DISPERSED; continue }
+            if m < 2 { continue }
+            let a = (m * q).to_i64() - (x * x).to_i64() - (x * (m - 1)).to_i64()
+            if a.to_f64() > x.to_f64() * o.sigma_background * bound[m] { marks[i] = DISPERSED }
+        }
+    }
+}
+
+@overflow(wrap)
+fn add_row(row: [u16], limit: u16, mut count: [u32], mut sum: [u32], mut square: [u64]) {
+    for i in 0..row.len() {
+        let v = if row[i] < limit { row[i].to_u32() } else { 0u32 }
+        count[i] += if row[i] < limit { 1u32 } else { 0u32 }
+        sum[i] += v
+        square[i] += (v * v).to_u64()
+    }
+}
+
+@overflow(wrap)
+fn drop_row(row: [u16], limit: u16, mut count: [u32], mut sum: [u32], mut square: [u64]) {
+    for i in 0..row.len() {
+        let v = if row[i] < limit { row[i].to_u32() } else { 0u32 }
+        count[i] -= if row[i] < limit { 1u32 } else { 0u32 }
+        sum[i] -= v
+        square[i] -= (v * v).to_u64()
+    }
+}
+
+/// Marks and returns the valid pixels with nothing but dispersed pixels within `r` of them.
+fn erode(mut state: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..state.len() {
+        if state[k] != DISPERSED { continue }
+        let (x, y) = (k % w, k / w)
+        if all_dispersed(state, w, std.num.max(x, r) - r, std.num.min(x + r + 1, w), std.num.max(y, r) - r, std.num.min(y + r + 1, h)) { out.push(k) }
+    }
+    for k in out { state[k] = DISPERSED | OBJECT }
+    out
+}
+
+fn all_dispersed(state: [u8], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+    for y in y0..y1 {
+        for x in x0..x1 { if state[y * w + x] & DISPERSED == 0 { return false } }
+    }
+    true
+}
+
+/// Compares a pixel with the mean of the valid pixels around it that aren't part of an object.
+fn is_strong(img: Image, state: [u8], k: u64, o: Options) -> bool {
+    let (w, r) = (img.width, o.half + 2)
+    let (x, y) = (k % w, k / w)
+    let (count, sum) = (0u64, 0u64)
+    for j in std.num.max(y, r) - r..std.num.min(y + r + 1, img.height) {
+        for i in std.num.max(x, r) - r..std.num.min(x + r + 1, w) {
+            let at = j * w + i
+            if state[at] & (MASKED | OBJECT) == 0 { count += 1; sum += img.values[at].to_u64() }
+        }
+    }
+    let mean = if count >= 2 { sum.to_f64() / count.to_f64() } else { 0.0 }
+    let v = img.values[k].to_f64()
+    v > 0.0 && v >= mean + o.sigma_strong * std.f64.sqrt(mean)
+}
+
+/// Joins strong pixels that touch, within an image or between consecutive ones, and measures each
+/// group. `pixels` must be sorted by frame, then position.
+pub fn group(pixels: [Pixel], width: u64, o: Options) -> Vec<Spot> {
+    let parent: Vec<u64> = []
+    for i in 0..pixels.len() { parent.push(i) }
+    let (below, behind) = (0u64, 0u64)
+    for i in 0..pixels.len() {
+        let p = pixels[i]
+        if i + 1 < pixels.len() && pixels[i + 1].frame == p.frame && pixels[i + 1].at == p.at + 1 && (p.at + 1) % width != 0 { join(mut parent, i, i + 1) }
+        below = seek(pixels, below, p.frame, p.at + width)
+        if below < pixels.len() && pixels[below].frame == p.frame && pixels[below].at == p.at + width { join(mut parent, i, below) }
+        behind = seek(pixels, behind, p.frame + 1, p.at)
+        if behind < pixels.len() && pixels[behind].frame == p.frame + 1 && pixels[behind].at == p.at { join(mut parent, i, behind) }
+    }
+    let slot: Vec<u64> = Vec.filled(pixels.len(), std.u64.MAX)
+    let spots: Vec<Spot> = []
+    let peaks: Vec<u16> = []
+    for i in 0..pixels.len() {
+        let root = find(mut parent, i)
+        let p = pixels[i]
+        let (x, y, z, v) = (p.at % width, p.at / width, p.frame, p.value.to_f64())
+        if slot[root] == std.u64.MAX {
+            slot[root] = spots.len()
+            spots.push(Spot { x: 0.0, y: 0.0, z: 0.0, counts: 0.0, pixels: 0, x0: x, x1: x + 1, y0: y, y1: y + 1, z0: z, z1: z + 1 })
+            peaks.push(0)
+        }
+        let n = slot[root]
+        let s = spots[n]
+        spots[n] = Spot {
+            x: s.x + v * (x.to_f64() + 0.5), y: s.y + v * (y.to_f64() + 0.5), z: s.z + v * (z.to_f64() + 0.5),
+            counts: s.counts + v, pixels: s.pixels + 1,
+            x0: std.num.min(s.x0, x), x1: std.num.max(s.x1, x + 1), y0: std.num.min(s.y0, y), y1: std.num.max(s.y1, y + 1), z0: s.z0, z1: z + 1,
+        }
+        peaks[n] = std.num.max(peaks[n], p.value)
+    }
+    // Several pixels can share the highest value: the one nearest the center counts.
+    let separation: Vec<f64> = Vec.filled(spots.len(), std.f64.INFINITY)
+    for i in 0..pixels.len() {
+        let p = pixels[i]
+        let n = slot[find(mut parent, i)]
+        if p.value != peaks[n] { continue }
+        let s = spots[n]
+        let dx = (p.at % width).to_f64() + 0.5 - s.x / s.counts
+        let dy = (p.at / width).to_f64() + 0.5 - s.y / s.counts
+        let dz = p.frame.to_f64() + 0.5 - s.z / s.counts
+        separation[n] = std.num.min(separation[n], std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+    }
+    let out: Vec<Spot> = []
+    for i in 0..spots.len() {
+        let s = spots[i]
+        if s.pixels < o.min_size || s.pixels > o.max_size { continue }
+        if separation[i] <= o.max_separation { out.push(Spot { x: s.x / s.counts, y: s.y / s.counts, z: s.z / s.counts, ..s }) }
+    }
+    out
+}
+
+/// The first index from `from` on whose pixel is at or after the given place.
+fn seek(pixels: [Pixel], from: u64, frame: u64, at: u64) -> u64 {
+    let i = from
+    while i < pixels.len() && (pixels[i].frame < frame || (pixels[i].frame == frame && pixels[i].at < at)) { i += 1 }
+    i
+}
+
+fn find(mut parent: Vec<u64>, i: u64) -> u64 {
+    let root = i
+    while parent[root] != root {
+        parent[root] = parent[parent[root]]
+        root = parent[root]
+    }
+    root
+}
+
+fn join(mut parent: Vec<u64>, a: u64, b: u64) {
+    let (x, y) = (find(mut parent, a), find(mut parent, b))
+    if x < y { parent[y] = x } else { parent[x] = y }
+}

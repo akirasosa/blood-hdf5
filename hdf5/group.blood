@@ -1,0 +1,275 @@
+/// Groups: listing links, and following paths through them.
+namespace hdf5
+
+/// Where a link leads.
+@derive(Eq, Show)
+pub enum Target {
+    /// An object in this file, by the offset of its header.
+    Object { at: u64 },
+    /// Another path in this file. It starts from the link's group unless it begins with `/`.
+    Soft { path: str },
+    /// A path in another file, whose name is usually relative to this file's folder.
+    External { file: str, path: str },
+    /// A kind of link that a program defined for itself.
+    Other { kind: u64 },
+}
+
+@derive(Eq, Show)
+pub struct Link { pub name: str, pub target: Target }
+
+@derive(Eq, Show, Copy)
+pub enum Kind { Group, Dataset, Datatype }
+
+/// How many soft links one path may go through.
+priv const MAX_HOPS: u64 = 64
+
+/// Follows `path` from the root group. The result is an object, or a path in another file.
+pub fn File.resolve(f: File, path: str) -> Target fails { Error } {
+    let at = f.root
+    let hops: u64 = 0
+    let steps: u64 = 0
+    // The names still to follow, last first.
+    let rest = path.split("/")
+    rest.reverse()
+    while !rest.is_empty() {
+        let name = rest[rest.len() - 1].clone()
+        rest.truncate(rest.len() - 1)
+        if name.is_empty() || name == "." { continue }
+        // A single link can hold thousands of names.
+        steps += 1
+        if steps > 10_000 { fail Error.LinkLoop }
+        match find_link(f.bytes, at, name)? {
+            .Object { at: next } => { at = next }
+            .Soft { path: inner } => {
+                hops += 1
+                if hops > MAX_HOPS { fail Error.LinkLoop }
+                if inner.starts_with("/") { at = f.root }
+                let parts = inner.split("/")
+                parts.reverse()
+                for p in parts { rest.push(p.clone()) }
+            }
+            .External { file, path: inner } => {
+                let full = inner.clone()
+                while !rest.is_empty() {
+                    let p = rest[rest.len() - 1].clone()
+                    rest.truncate(rest.len() - 1)
+                    if !p.is_empty() { full.push("/"); full.push(p) }
+                }
+                return .External { file: file.clone(), path: full }
+            }
+            .Other { .. } => fail Error.NotFound,
+        }
+    }
+    .Object { at }
+}
+
+/// Follows `path` to an object in this file.
+priv fn locate(f: File, path: str) -> u64 fails { Error } {
+    match f.resolve(path)? {
+        .Object { at } => at,
+        .External { .. } => fail Error.External,
+        _ => fail Error.NotFound,
+    }
+}
+
+/// Says whether `path` leads to an object in this file.
+pub fn File.contains(f: File, path: str) -> bool fails { Error } {
+    try { let _ = locate(f, path)?; true } catch { Error.NotFound | Error.External => false, _ => ? }
+}
+
+pub fn File.kind(f: File, path: str) -> Kind fails { Error } { kind_at(f.bytes, locate(f, path)?)? }
+
+priv fn kind_at(d: [u8], header: u64) -> Kind fails { Error } {
+    let typed = false
+    // Attributes don't matter here, so shared messages don't need following.
+    for (m, _) in own_messages(d, header)? {
+        if m.kind == LAYOUT || m.kind == DATASPACE { return .Dataset }
+        if m.kind == SYMBOL_TABLE || m.kind == LINK_INFO || m.kind == LINK { return .Group }
+        if m.kind == DATATYPE { typed = true }
+    }
+    if typed { .Datatype } else { .Group }
+}
+
+/// Lists the links of the group at `path`, sorted by name.
+pub fn File.links(f: File, path: str) -> Vec<Link> fails { Error } { links_at(f.bytes, locate(f, path)?)? }
+
+/// Lists the names in the group at `path`, sorted.
+pub fn File.names(f: File, path: str) -> Vec<str> fails { Error } { [l.name.clone() for l in f.links(path)?] }
+
+/// Lists the path of every object under the root group, parents first. Links that lead out of the
+/// file or nowhere are left out, and an object with several names is listed once, under
+/// the first of them.
+pub fn File.paths(f: File) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let seen = std.BTreeSet.new<u64>()
+    let todo: Vec<(str, u64)> = [("", f.root)]
+    let room = f.max_bytes
+    while !todo.is_empty() {
+        let (path, at) = todo[todo.len() - 1].clone()
+        todo.truncate(todo.len() - 1)
+        if !seen.insert(at) { continue }
+        if !path.is_empty() { out.push(path.clone()) }
+        if kind_at(f.bytes, at)? != .Group { continue }
+        let links = links_at(f.bytes, at)?
+        links.reverse()
+        for l in links {
+            if l.target is .Object { at: child } && !seen.contains(child) {
+                let full = "$path/${l.name}"
+                if full.len() + 32 > room { fail Error.TooLarge }
+                room -= full.len() + 32
+                todo.push((full, child))
+            }
+        }
+    }
+    out
+}
+
+priv fn links_at(d: [u8], group: u64) -> Vec<Link> fails { Error } {
+    let out: Vec<Link> = []
+    if kind_at(d, group)? != .Group { fail Error.NotFound }
+    let used: u64 = 0
+    for m in messages(d, group)? {
+        if m.kind == SYMBOL_TABLE {
+            symbols(d, m.at, .None, mut used, mut out)?
+        } else if m.kind == LINK {
+            let _ = read_link(d, m.at, .None, mut out)?
+        } else if m.kind == LINK_INFO {
+            dense_links(d, m.at, .None, mut used, mut out)?
+        }
+    }
+    out.sort_by { (a: Link, b: Link) -> Ordering => a.name.cmp(b.name) }
+    out
+}
+
+priv fn find_link(d: [u8], group: u64, name: str) -> Target fails { Error } {
+    let want: Option<[u8]> = .Some(name)
+    let out: Vec<Link> = []
+    let used: u64 = 0
+    for m in messages(d, group)? {
+        if m.kind == SYMBOL_TABLE {
+            symbols(d, m.at, want, mut used, mut out)?
+        } else if m.kind == LINK {
+            let _ = read_link(d, m.at, want, mut out)?
+        } else if m.kind == LINK_INFO {
+            dense_links(d, m.at, want, mut used, mut out)?
+        }
+        if !out.is_empty() { return out[0].target.clone() }
+    }
+    fail Error.NotFound
+}
+
+/// Names are UTF-8 or ASCII. Anything else is shown with replacement characters.
+priv fn name_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+/// Reads the link message at `start` into `out`, unless `want` is another name. Returns how many bytes
+/// it read.
+priv fn read_link(d: [u8], start: u64, want: Option<[u8]>, mut out: Vec<Link>) -> u64 fails { Error } {
+    if uint(d, start, 1)? != 1 { fail Error.Corrupt { at: start } }
+    let flags = uint(d, start + 1, 1)?
+    let at = start + 2
+    let kind: u64 = 0
+    if flags & 8 != 0 { kind = uint(d, at, 1)?; at += 1 }
+    if flags & 4 != 0 { at += 8 }
+    if flags & 16 != 0 { at += 1 }
+    let width = 1u64 << (flags & 3)
+    let len = uint(d, at, width)?
+    at += width
+    let name = span(d, at, len)?
+    at += len
+    if want is .Some(w) && w != name { return at - start }
+    let target: Target = if kind == 0 {
+        let to = address(d, at)?
+        at += 8
+        .Object { at: to }
+    } else {
+        let body = span(d, at + 2, uint(d, at, 2)?)?
+        at += 2 + body.len()
+        if kind == 1 {
+            .Soft { path: name_of(until_nul(body)) }
+        } else if kind == 64 {
+            if body.is_empty() { fail Error.Corrupt { at } }
+            let file = until_nul(body[1..])
+            if file.len() + 2 > body.len() { fail Error.Corrupt { at } }
+            .External { file: name_of(file), path: name_of(until_nul(body[file.len() + 2..])) }
+        } else {
+            .Other { kind }
+        }
+    }
+    out.push(Link { name: name_of(name), target })
+    at - start
+}
+
+/// Reads an old-style group: a B-tree of symbol nodes, with names in a local heap.
+///
+/// `used` counts the bytes that were looked at, over all messages of a group. Nodes and names don't
+/// overlap, so a group that needs much more than the file has is damaged. Keys repeat some names.
+priv fn symbols(d: [u8], message: u64, want: Option<[u8]>, mut used: u64, mut out: Vec<Link>) fails { Error } {
+    let .Some(tree) = maybe_address(d, message)? else { return }
+    let heap = address(d, message + 8)?
+    expect(d, heap, b"HEAP")?
+    let names = span(d, address(d, heap + 24)?, uint(d, heap + 8, 8)?)?
+    let nodes: Vec<u64> = [tree]
+    let next: u64 = 0
+    while next < nodes.len() {
+        let at = nodes[next]
+        next += 1
+        if starts_with(d, at, b"SNOD") {
+            for i in 0..uint(d, at + 6, 2)? {
+                let entry = at + 8 + 40 * i
+                let offset = uint(d, entry, 8)?
+                if offset >= names.len() { fail Error.Corrupt { at: entry } }
+                let name = until_nul(names[offset..])
+                used += 40 + name.len()
+                if used > 4 * d.len() { fail Error.Corrupt { at: tree } }
+                if want is .Some(w) && w != name { continue }
+                let target: Target = if uint(d, entry + 16, 4)? == 2 {
+                    let to = uint(d, entry + 24, 4)?
+                    if to >= names.len() { fail Error.Corrupt { at: entry } }
+                    let to = until_nul(names[to..])
+                    used += to.len()
+                    .Soft { path: name_of(to) }
+                } else {
+                    .Object { at: address(d, entry + 8)? }
+                }
+                out.push(Link { name: name_of(name), target })
+            }
+            continue
+        }
+        expect(d, at, b"TREE")?
+        if uint(d, at + 4, 1)? != 0 { fail Error.Corrupt { at } }
+        let count = uint(d, at + 6, 2)?
+        used += 24
+        for i in 0..count {
+            used += 16
+            if used > 4 * d.len() { fail Error.Corrupt { at: tree } }
+            if want is .Some(w) {
+                // The names under child `i` are above key `i` and up to key `i + 1`.
+                let (low, high) = (uint(d, at + 24 + 16 * i, 8)?, uint(d, at + 40 + 16 * i, 8)?)
+                if low >= names.len() || high >= names.len() { fail Error.Corrupt { at } }
+                used += until_nul(names[low..]).len() + until_nul(names[high..]).len()
+                let below = std.bytes.cmp(w, until_nul(names[low..])) != .Greater && !until_nul(names[low..]).is_empty()
+                if below || std.bytes.cmp(w, until_nul(names[high..])) == .Greater { continue }
+            }
+            nodes.push(address(d, at + 32 + 16 * i)?)
+        }
+    }
+}
+
+/// Reads a group with many links in the newer format: a B-tree of name hashes, pointing to link
+/// messages in a fractal heap.
+priv fn dense_links(d: [u8], message: u64, want: Option<[u8]>, mut used: u64, mut out: Vec<Link>) fails { Error } {
+    let at = message + 2 + (if uint(d, message + 1, 1)? & 1 == 1 { 8u64 } else { 0u64 })
+    let .Some(heap) = maybe_address(d, at)? else { return }
+    let h = open_heap(d, heap)?
+    let tree = address(d, at + 8)?
+    let hash: Option<u64> = if want is .Some(w) { .Some(lookup3(w).to_u64()) } else { .None }
+    let found = records(d, tree, 5, hash)?
+    if found.size != 4 + h.id_size { fail Error.Corrupt { at: tree } }
+    for r in found.at {
+        let (place, size) = heap_object(d, mut h, r + 4)?
+        // Different links are in different places.
+        let _ = span(d, place, size)?
+        used += size
+        if used > d.len() || read_link(d, place, want, mut out)? > size { fail Error.Corrupt { at: heap } }
+    }
+}

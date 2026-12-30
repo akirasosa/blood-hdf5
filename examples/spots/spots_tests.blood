@@ -1,0 +1,28 @@
+namespace spots
+
+/// A flat background of 2 with one 3x3 spot, centered on column 20, row `y`.
+fn image(y: u64) -> Image {
+    let values: Vec<u16> = Vec.filled(40 * 40, 2)
+    for j in y - 1..y + 2 { for i in 19..22 { values[j * 40 + i] = 50 } }
+    values[y * 40 + 20] = 200
+    // A gap between modules isn't a spot.
+    for i in 0..40 { values[35 * 40 + i] = std.u16.MAX }
+    Image { width: 40, height: 40, values }
+}
+
+test "a spot on two consecutive images is one spot" {
+    let o = Options {}
+    let pixels = strong_pixels(image(12), 0, o)
+    for p in strong_pixels(image(12), 1, o) { pixels.push(p) }
+    let spots = group(pixels, 40, o)
+    assert spots.len() == 1
+    assert (spots[0].x, spots[0].y, spots[0].z) == (20.5, 12.5, 1.0)
+    assert spots[0].pixels == 18 && spots[0].counts == 1200.0
+}
+
+test "spots apart from each other stay apart" {
+    let o = Options {}
+    let pixels = strong_pixels(image(12), 0, o)
+    for p in strong_pixels(image(25), 1, o) { pixels.push(p) }
+    assert group(pixels, 40, o).len() == 2
+}

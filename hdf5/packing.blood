@@ -1,0 +1,130 @@
+/// The two filters that store values in fewer bits: scale-offset, which also subtracts the smallest
+/// value, and N-bit, which drops bits that a datatype doesn't use.
+namespace hdf5
+
+/// Reads bits from the highest of each byte to the lowest.
+priv struct BitReader { d: [u8], at: u64, left: u64 }
+
+/// Reads the next `n` bits (`n <= 8`).
+@inline priv fn take_bits(mut r: BitReader, n: u64) -> u64 fails { Error } {
+    if r.at >= r.d.len() { fail Error.Truncated }
+    let v = r.d[r.at].to_u64() & ((1u64 << r.left) - 1)
+    if n < r.left { r.left -= n; return v >> r.left }
+    let more = n - r.left
+    r.at += 1
+    r.left = 8
+    if more == 0 { return v }
+    if r.at >= r.d.len() { fail Error.Truncated }
+    r.left = 8 - more
+    (v << more) | (r.d[r.at].to_u64() >> r.left)
+}
+
+/// Reads an `n`-bit number, highest bits first.
+priv fn take_number(mut r: BitReader, n: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    let left = n
+    // The first piece brings the rest to whole bytes.
+    if left % 8 != 0 { v = take_bits(mut r, left % 8)?; left -= left % 8 }
+    while left > 0 { v = (v << 8) | take_bits(mut r, 8)?; left -= 8 }
+    v
+}
+
+priv fn put(mut out: [u8], at: u64, size: u64, big_endian: bool, v: u64) {
+    for i in 0..size { out[at + (if big_endian { size - 1 - i } else { i })] = (v >> (8 * i)).to_u8() }
+}
+
+priv fn unpack_scale_offset(d: [u8], p: [u64], limit: u64, at: u64) -> Vec<u8> fails { Error } {
+    if p.len() < 8 { fail Error.Corrupt { at } }
+    let (kind, digits, n, float, size, big_endian, has_fill) = (p[0], p[1], p[2], p[3] == 1, p[4], p[6] == 1, p[7] == 1)
+    if !(size == 1 || size == 2 || size == 4 || size == 8) || n > limit / size || kind == 1 || (float && size < 4) { fail Error.Corrupt { at } }
+    // Integers may ask to keep every bit, which stores them as they are.
+    if !float && digits == 8 * size { return d.to_vec() }
+    let bits = uint(d, 0, 4)?
+    if bits > 8 * size { fail Error.Corrupt { at } }
+    let least = uint(d, 5, std.num.min(uint(d, 4, 1)?, 8))?
+    let body = span(d, 21, d.len().saturating_sub(21))?
+    let out: Vec<u8> = Vec.filled(n * size, 0)
+    if bits == 8 * size {
+        let _ = std.slice.copy_bytes(mut out, span(body, 0, n * size)?)
+        return out
+    }
+    let fill: u64 = 0
+    if has_fill {
+        if p.len() < 8 + (size + 3) / 4 { fail Error.Corrupt { at } }
+        fill = p[8] | (if size == 8 { p[9] << 32 } else { 0u64 })
+    }
+    let r = BitReader { d: body, at: 0, left: 8 }
+    let top = (1u64 << bits) - 1
+    let digits = digits.to_u32().to_i32().to_f64()
+    let scale = std.f64.pow(10.0, digits)
+    for i in 0..n {
+        let v = take_number(mut r, bits)?
+        let value = if has_fill && v == top {
+            fill
+        } else if !float {
+            v.wrapping_add(least)
+        } else if size == 4 {
+            let base = std.f32.from_bits(least.to_u32())
+            std.f32.to_bits(v.to_u32().to_i32().to_f32() / scale.to_f32() + base).to_u64()
+        } else {
+            std.f64.to_bits(v.to_i64().to_f64() / scale + std.f64.from_bits(least))
+        }
+        put(mut out, i * size, size, big_endian, value)
+    }
+    out
+}
+
+priv fn unpack_nbit(d: [u8], p: [u64], limit: u64, at: u64) -> Vec<u8> fails { Error } {
+    if p.len() < 5 { fail Error.Corrupt { at } }
+    if p[1] != 0 { return d.to_vec() }
+    let (n, size) = (p[2], p[4])
+    if size == 0 || n > limit / size { fail Error.Corrupt { at } }
+    let out: Vec<u8> = Vec.filled(n * size, 0)
+    let r = BitReader { d, at: 0, left: 8 }
+    for i in 0..n { let _ = nbit_value(mut r, p, 3, mut out, i * size, size, 0)? }
+    out
+}
+
+priv fn param(p: [u64], i: u64) -> u64 fails { Error } {
+    if i >= p.len() { fail Error.Truncated }
+    p[i]
+}
+
+/// Unpacks one value into the `room` bytes at `to`. Its description starts at parameter `i` with a
+/// class and a size. Returns where the description ends.
+priv fn nbit_value(mut r: BitReader, p: [u64], i: u64, mut out: [u8], to: u64, room: u64, depth: u64) -> u64 fails { Error } {
+    let (class, size) = (param(p, i)?, param(p, i + 1)?)
+    if size == 0 || size > room || depth > MAX_DEPTH { fail Error.Corrupt { at: 0 } }
+    match class {
+        1 => {
+            let (order, count, offset) = (param(p, i + 2)?, param(p, i + 3)?, param(p, i + 4)?)
+            if size > 8 || count == 0 || count + offset > 8 * size { fail Error.Unsupported { feature: .Filter { id: NBIT } } }
+            put(mut out, to, size, order == 1, take_number(mut r, count)? << offset)
+            i + 5
+        }
+        2 => {
+            let inner = param(p, i + 3)?
+            if inner == 0 || inner > size { fail Error.Corrupt { at: 0 } }
+            let end = i + 2
+            for k in 0..size / inner { end = nbit_value(mut r, p, i + 2, mut out, to + k * inner, inner, depth + 1)? }
+            end
+        }
+        3 => {
+            let next = i + 3
+            // Every value takes up bits, so the work has a limit.
+            if param(p, i + 2)? == 0 { fail Error.Corrupt { at: 0 } }
+            for _ in 0..param(p, i + 2)? {
+                let offset = param(p, next)?
+                if offset > size { fail Error.Corrupt { at: 0 } }
+                next = nbit_value(mut r, p, next + 1, mut out, to + offset, size - offset, depth + 1)?
+            }
+            next
+        }
+        4 => {
+            // A type that N-bit leaves alone.
+            for k in 0..size { out[to + k] = take_bits(mut r, 8)?.to_u8() }
+            i + 2
+        }
+        _ => fail Error.Corrupt { at: 0 },
+    }
+}

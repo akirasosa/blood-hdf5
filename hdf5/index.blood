@@ -1,0 +1,256 @@
+/// Chunk indexes: how a dataset's chunks are found. The older format has one, a version 1 B-tree. The
+/// newer format has five more. All but the B-trees number the chunks in order, so a chunk's place
+/// follows from its number.
+namespace hdf5
+
+@derive(Copy)
+priv enum Index {
+    None,
+    Tree,
+    Single { size: Option<u64>, skipped: u64 },
+    Implicit,
+    // `whole_edges` is false when chunks that stick out of the dataset are stored unfiltered.
+    Fixed { whole_edges: bool },
+    Extensible { whole_edges: bool },
+    Tree2 { whole_edges: bool },
+}
+
+/// The mask that says every filter was skipped.
+priv const UNFILTERED: u64 = 0xffff_ffff
+
+/// Collects chunks, working out their numbers.
+priv struct Collector {
+    out: Vec<Chunk>
+    dims: Vec<u64>
+    chunk: Vec<u64>
+    whole_edges: bool
+    /// The dimensions from fastest to slowest, with how many chunks each can hold.
+    order: Vec<(u64, u64)>
+    /// The position being added, in chunks.
+    scaled: Vec<u64>
+    /// The size of an unfiltered chunk, in bytes.
+    raw: u64
+    /// How many entries were read. They don't overlap, so real ones take up space in the file.
+    read: u64
+}
+
+/// Adds the chunk at `scaled`, unless it lies outside the dataset's current size.
+priv fn Collector.add(mut c: Collector, at: u64, size: u64, skipped: u64) {
+    let number: u64 = 0
+    let partial = false
+    for i in 0..c.chunk.len() {
+        let across = div_up(c.dims[i], c.chunk[i])
+        if c.scaled[i] >= across { return }
+        number = number * across + c.scaled[i]
+        if c.dims[i] - c.scaled[i] * c.chunk[i] < c.chunk[i] { partial = true }
+    }
+    c.out.push(Chunk { number, at, size, skipped: if partial && !c.whole_edges { UNFILTERED } else { skipped } })
+}
+
+priv fn Collector.add_number(mut c: Collector, number: u64, at: u64, size: u64, skipped: u64) {
+    let rest = number
+    for i in 0..c.order.len() {
+        let (dim, count) = c.order[i]
+        if i + 1 == c.order.len() { c.scaled[dim] = rest; break }
+        c.scaled[dim] = rest % count
+        rest /= count
+    }
+    c.add(at, size, skipped)
+}
+
+/// Counts `n` more entries of the index.
+priv fn Collector.count(mut c: Collector, d: [u8], at: u64, n: u64) fails { Error } {
+    c.read += n
+    if c.read > d.len() / 8 { fail Error.Corrupt { at } }
+}
+
+/// Lists the chunks of `ds` that are inside its current size, in the order of their numbers.
+priv fn find_chunks(d: [u8], ds: Dataset, chunk: [u64], index: Index, at: u64) -> Vec<Chunk> fails { Error } {
+    let raw = times(product(chunk)?, ds.datatype.size())?
+    if at == UNDEFINED || ds.len() == 0 { return [] }
+    if at >= d.len() { fail Error.Truncated }
+    let whole_edges = match index { .Fixed { whole_edges } | .Extensible { whole_edges } | .Tree2 { whole_edges } => whole_edges, _ => true }
+    let c = Collector { out: [], dims: ds.dims.clone(), chunk: chunk.to_vec(), whole_edges, order: [], scaled: Vec.filled(chunk.len(), 0), raw, read: 0 }
+    // The unlimited dimension counts as the slowest one.
+    let slowest: u64 = 0
+    for i in 0..chunk.len() { if ds.max_dims[i] == UNDEFINED { slowest = i } }
+    for i in 0..chunk.len() {
+        let dim = chunk.len() - 1 - i
+        if dim != slowest { c.order.push((dim, std.num.max(div_up(ds.max_dims[dim], chunk[dim]), 1))) }
+    }
+    c.order.push((slowest, std.num.max(div_up(ds.max_dims[slowest], chunk[slowest]), 1)))
+    let filtered = !ds.filters.is_empty()
+    match index {
+        .None => (),
+        .Single { size, skipped } => c.add_number(0, at, size ?? raw, skipped),
+        .Implicit => {
+            let count: u64 = 1
+            for (_, n) in c.order {
+                if count > d.len() / n { fail Error.Truncated }
+                count *= n
+            }
+            if count > (d.len() - at) / raw { fail Error.Truncated }
+            for i in 0..count { c.add_number(i, at + i * raw, raw, 0) }
+        }
+        .Fixed { .. } => fixed_array(d, at, mut c)?,
+        .Extensible { .. } => extensible_array(d, at, mut c)?,
+        .Tree2 { .. } => new_tree(d, at, filtered, mut c)?,
+        .Tree => old_tree(d, at, mut c)?,
+    }
+    let Collector { out, .. } = move c
+    let sorted = true
+    for i in 1..out.len() { if out[i].number < out[i - 1].number { sorted = false } }
+    if !sorted { out.sort_by { (a: Chunk, b: Chunk) -> Ordering => a.number.cmp(b.number) } }
+    out
+}
+
+priv fn old_tree(d: [u8], tree: u64, mut c: Collector) fails { Error } {
+    let rank = c.chunk.len()
+    let key = 8 + 8 * (rank + 1)
+    let nodes: Vec<u64> = [tree]
+    let next: u64 = 0
+    while next < nodes.len() {
+        let at = nodes[next]
+        next += 1
+        expect(d, at, b"TREE")?
+        if uint(d, at + 4, 1)? != 1 { fail Error.Corrupt { at } }
+        let level = uint(d, at + 5, 1)?
+        let count = uint(d, at + 6, 2)?
+        c.count(d, at, count)?
+        for i in 0..count {
+            let k = at + 24 + (key + 8) * i
+            let child = address(d, k + key)?
+            if level > 0 { nodes.push(child); continue }
+            for j in 0..rank {
+                let origin = uint(d, k + 8 + 8 * j, 8)?
+                if origin % c.chunk[j] != 0 { fail Error.Corrupt { at: k } }
+                c.scaled[j] = origin / c.chunk[j]
+            }
+            c.add(child, uint(d, k, 4)?, uint(d, k + 4, 4)?)
+        }
+    }
+}
+
+/// Reads `n` array entries, for the chunks numbered from `first` on.
+priv fn entries(d: [u8], at: u64, n: u64, size: u64, first: u64, mut c: Collector) fails { Error } {
+    c.count(d, at, n)?
+    for i in 0..n {
+        let e = at + i * size
+        let .Some(to) = maybe_address(d, e)? else { continue }
+        if size == 8 {
+            c.add_number(first + i, to, c.raw, 0)
+        } else {
+            c.add_number(first + i, to, uint(d, e + 8, size - 12)?, uint(d, e + size - 4, 4)?)
+        }
+    }
+}
+
+/// The size of an array's entries: an address, and for filtered chunks also a size and a mask.
+priv fn entry_size(d: [u8], array: u64) -> u64 fails { Error } {
+    let size = uint(d, array + 6, 1)?
+    let ok = match uint(d, array + 5, 1)? { 0 => size == 8, 1 => size > 12 && size <= 20, _ => false }
+    if !ok { fail Error.Corrupt { at: array } }
+    size
+}
+
+/// Reads the pages that a bitmap marks as written, from its bit `bit` on. Each page ends with its
+/// own checksum.
+priv fn pages(d: [u8], bitmap: u64, bit: u64, at: u64, n: u64, page: u64, size: u64, first: u64, mut c: Collector) fails { Error } {
+    for i in 0..div_up(n, page) {
+        if uint(d, bitmap + (bit + i) / 8, 1)? & (128u64 >> ((bit + i) % 8)) == 0 { continue }
+        let count = std.num.min(page, n - i * page)
+        let start = plus(at, i * (page * size + 4))?
+        verify(d, start, b"", count * size)?
+        entries(d, start, count, size, first + i * page, mut c)?
+    }
+}
+
+priv fn fixed_array(d: [u8], array: u64, mut c: Collector) fails { Error } {
+    verify(d, array, b"FAHD", 24)?
+    let size = entry_size(d, array)?
+    let bits = uint(d, array + 7, 1)?
+    let n = uint(d, array + 8, 8)?
+    let .Some(block) = maybe_address(d, array + 16)? else { return }
+    if bits > 32 { fail Error.Corrupt { at: array } }
+    if n > d.len() / size { fail Error.Truncated }
+    let page = 1u64 << bits
+    if n <= page {
+        verify(d, block, b"FADB", 14 + n * size)?
+        entries(d, block + 14, n, size, 0, mut c)?
+        return
+    }
+    let bitmap = (div_up(n, page) + 7) / 8
+    verify(d, block, b"FADB", 14 + bitmap)?
+    pages(d, block + 14, 0, block + 14 + bitmap + 4, n, page, size, 0, mut c)?
+}
+
+/// The array grows in steps: step `s` adds `2^(s/2)` blocks of `least * 2^((s+1)/2)` entries. The
+/// index block holds the first entries itself, then points to the blocks of the first steps, then
+/// to one secondary block for each later step.
+priv fn extensible_array(d: [u8], array: u64, mut c: Collector) fails { Error } {
+    verify(d, array, b"EAHD", 68)?
+    let size = entry_size(d, array)?
+    let bits = uint(d, array + 7, 1)?
+    let direct = uint(d, array + 8, 1)?
+    let least = uint(d, array + 9, 1)?
+    let pointers = uint(d, array + 10, 1)?
+    let page_bits = uint(d, array + 11, 1)?
+    let .Some(index) = maybe_address(d, array + 60)? else { return }
+    if bits > 40 || least == 0 || pointers == 0 || page_bits > 32 || log2(least) > bits { fail Error.Corrupt { at: array } }
+    let steps = 1 + bits - log2(least)
+    let early = 2 * log2(pointers)
+    if early > steps { fail Error.Corrupt { at: array } }
+    let page = 1u64 << page_bits
+    let blocks = 2 * (pointers - 1)
+    verify(d, index, b"EAIB", 14 + direct * size + 8 * (blocks + steps - early))?
+    entries(d, index + 14, direct, size, 0, mut c)?
+    let head = 14 + (bits + 7) / 8
+    let first = direct
+    let at = index + 14 + direct * size
+    for s in 0..steps {
+        let count = 1u64 << (s / 2)
+        let n = least << ((s + 1) / 2)
+        if s < early {
+            for _ in 0..count {
+                let found = maybe_address(d, at)?
+                at += 8
+                if found is .Some(block) {
+                    verify(d, block, b"EADB", head + n * size)?
+                    entries(d, block + head, n, size, first, mut c)?
+                }
+                first += n
+            }
+            continue
+        }
+        let secondary = maybe_address(d, at)?
+        at += 8
+        let .Some(second) = secondary else { first += count * n; continue }
+        let bitmap = if n > page { (n / page + 7) / 8 } else { 0u64 }
+        verify(d, second, b"EASB", head + count * (bitmap + 8))?
+        for i in 0..count {
+            if maybe_address(d, second + head + count * bitmap + 8 * i)? is .Some(block) {
+                if bitmap == 0 {
+                    verify(d, block, b"EADB", head + n * size)?
+                    entries(d, block + head, n, size, first, mut c)?
+                } else {
+                    verify(d, block, b"EADB", head)?
+                    // The blocks' bits are packed, though the bitmap has whole bytes for each block.
+                    pages(d, second + head, i * (n / page), block + head + 4, n, page, size, first, mut c)?
+                }
+            }
+            first += n
+        }
+    }
+}
+
+priv fn new_tree(d: [u8], tree: u64, filtered: bool, mut c: Collector) fails { Error } {
+    let rank = c.chunk.len()
+    let found = records(d, tree, if filtered { 11u64 } else { 10u64 }, .None)?
+    let place = if filtered { found.size.wrapping_sub(8 * rank) } else { 8u64 }
+    if found.size != place + 8 * rank || (filtered && (place <= 12 || place > 20)) { fail Error.Corrupt { at: tree } }
+    for at in found.at {
+        for i in 0..rank { c.scaled[i] = uint(d, at + place + 8 * i, 8)? }
+        let (size, skipped) = if filtered { (uint(d, at + 8, place - 12)?, uint(d, at + place - 4, 4)?) } else { (c.raw, 0u64) }
+        if maybe_address(d, at)? is .Some(to) { c.add(to, size, skipped) }
+    }
+}

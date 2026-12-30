@@ -1,0 +1,114 @@
+/// Object headers: the list of messages that describe a group, dataset or committed datatype.
+namespace hdf5
+
+/// Where a message's contents are. Shared messages have already been followed.
+@derive(Copy)
+priv struct Message { kind: u64, at: u64, size: u64 }
+
+priv const DATASPACE: u64 = 0x01
+priv const LINK_INFO: u64 = 0x02
+priv const DATATYPE: u64 = 0x03
+priv const OLD_FILL: u64 = 0x04
+priv const FILL: u64 = 0x05
+priv const LINK: u64 = 0x06
+priv const EXTERNAL_FILES: u64 = 0x07
+priv const LAYOUT: u64 = 0x08
+priv const GROUP_INFO: u64 = 0x0a
+priv const FILTERS: u64 = 0x0b
+priv const ATTRIBUTE: u64 = 0x0c
+priv const CONTINUATION: u64 = 0x10
+priv const SYMBOL_TABLE: u64 = 0x11
+priv const ATTRIBUTE_INFO: u64 = 0x15
+priv const REFERENCE_COUNT: u64 = 0x16
+
+/// Lists the messages of an object header, following continuation blocks and shared messages.
+priv fn messages(d: [u8], header: u64) -> Vec<Message> fails { Error } {
+    let out = own_messages(d, header)?
+    // Only the few that describe a dataset can be shared. Following many would take long.
+    let followed: u64 = 0
+    for i in 0..out.len() {
+        let (m, flags) = out[i]
+        if flags & 2 == 0 { continue }
+        followed += 1
+        if followed > 16 { fail Error.Corrupt { at: header } }
+        out[i] = (shared(d, m.kind, m.at)?, 0u64)
+    }
+    [m for (m, _) in out]
+}
+
+/// The header of the object that holds a shared message.
+priv fn shared_header(d: [u8], at: u64) -> u64 fails { Error } {
+    let version = uint(d, at, 1)?
+    if version == 0 || version > 3 { fail Error.Corrupt { at } }
+    if version == 3 && uint(d, at + 1, 1)? == 1 { fail Error.Unsupported { feature: .SharedMessage } }
+    address(d, at + (if version == 1 { 16u64 } else { 2u64 }))?
+}
+
+/// Follows a shared message at `at` to the object that holds it.
+priv fn shared(d: [u8], kind: u64, at: u64) -> Message fails { Error } {
+    let header = shared_header(d, at)?
+    for (m, flags) in own_messages(d, header)? {
+        if m.kind == kind && flags & 2 == 0 { return m }
+    }
+    fail Error.Corrupt { at }
+}
+
+/// The messages with their flags.
+priv fn own_messages(d: [u8], header: u64) -> Vec<(Message, u64)> fails { Error } {
+    let out: Vec<(Message, u64)> = []
+    let blocks: Vec<(u64, u64)> = []
+    let newer = starts_with(d, header, b"OHDR")
+    let prefix: u64 = 8
+    if newer {
+        if uint(d, header + 4, 1)? != 2 { fail Error.Unsupported { feature: .HeaderVersion } }
+        let flags = uint(d, header + 5, 1)?
+        let start = header + 6 + (if flags & 32 != 0 { 16u64 } else { 0u64 }) + (if flags & 16 != 0 { 4u64 } else { 0u64 })
+        let width = 1u64 << (flags & 3)
+        let size = uint(d, start, width)?
+        start += width
+        let _ = span(d, start, size)?
+        verify(d, header, b"OHDR", start + size - header)?
+        prefix = if flags & 4 != 0 { 6 } else { 4 }
+        blocks.push((start, size))
+    } else {
+        if uint(d, header, 1)? != 1 { fail Error.Unsupported { feature: .HeaderVersion } }
+        blocks.push((header + 16, uint(d, header + 8, 4)?))
+    }
+    let next: u64 = 0
+    let total: u64 = 0
+    while next < blocks.len() {
+        let (at, size) = blocks[next]
+        next += 1
+        let _ = span(d, at, size)?
+        let end = at + size
+        while end - at >= prefix {
+            let (kind, length, flags) = if newer {
+                (uint(d, at, 1)?, uint(d, at + 1, 2)?, uint(d, at + 3, 1)?)
+            } else {
+                (uint(d, at, 2)?, uint(d, at + 2, 2)?, uint(d, at + 4, 1)?)
+            }
+            let m = Message { kind, at: at + prefix, size: length }
+            if length > end - m.at { fail Error.Corrupt { at } }
+            if kind == CONTINUATION {
+                // Blocks that repeat would never end. Real ones don't overlap, so they fit in the file.
+                if blocks.len() > 20_000 || total > d.len() { fail Error.Corrupt { at } }
+                let (more, room) = (address(d, m.at)?, uint(d, m.at + 8, 8)?)
+                let _ = span(d, more, room)?
+                total += room
+                for (used, _) in blocks { if used == more || used == more + 4 { fail Error.Corrupt { at } } }
+                if newer {
+                    if room < 8 { fail Error.Corrupt { at } }
+                    verify(d, more, b"OCHK", room - 4)?
+                    blocks.push((more + 4, room - 8))
+                } else {
+                    blocks.push((more, room))
+                }
+            }
+            // Bit 7 says that a reader that doesn't know this kind must give up.
+            if kind > 0x18 && flags & 128 != 0 { fail Error.Unsupported { feature: .UnknownMessage } }
+            at = m.at + length
+            if kind != 0 && kind != CONTINUATION { out.push((m, flags)) }
+        }
+    }
+    out
+}

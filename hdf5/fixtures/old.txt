@@ -1,0 +1,397 @@
+attribute	/attributes	bytes	[]	1232521124
+attribute	/attributes	empty	empty
+attribute	/attributes	flag	[]	2768625435
+attribute	/attributes	grid	[3, 4]	2833800532
+attribute	/attributes	number	[]	3209417205
+attribute	/attributes	text	[]	3245161380
+attribute	/attributes	texts	[2]	1048019239
+attribute	/attributes/many	a000	[0]	0
+attribute	/attributes/many	a001	[1]	1696784233
+attribute	/attributes/many	a002	[2]	538004427
+attribute	/attributes/many	a003	[3]	1334598860
+attribute	/attributes/many	a004	[4]	2432700938
+attribute	/attributes/many	a005	[5]	1821330972
+attribute	/attributes/many	a006	[6]	2714158860
+attribute	/attributes/many	a007	[0]	0
+attribute	/attributes/many	a008	[1]	1696784233
+attribute	/attributes/many	a009	[2]	538004427
+attribute	/attributes/many	a010	[3]	1334598860
+attribute	/attributes/many	a011	[4]	2432700938
+attribute	/attributes/many	a012	[5]	1821330972
+attribute	/attributes/many	a013	[6]	2714158860
+attribute	/attributes/many	a014	[0]	0
+attribute	/attributes/many	a015	[1]	1696784233
+attribute	/attributes/many	a016	[2]	538004427
+attribute	/attributes/many	a017	[3]	1334598860
+attribute	/attributes/many	a018	[4]	2432700938
+attribute	/attributes/many	a019	[5]	1821330972
+attribute	/named	note	[]	2844319735
+attribute	/ordered	apple	[]	3281155756
+attribute	/ordered	mango	[]	4217247224
+attribute	/ordered	zebra	[]	2146171722
+attribute	/types/uses_named	also	[]	2550796669
+dataset	/filters/all_be_i2	[21, 21]	357818135
+dataset	/filters/all_f8	[21, 21]	2150088776
+dataset	/filters/all_i4	[21, 21]	2825990857
+dataset	/filters/all_u1	[21, 21]	2020296616
+dataset	/filters/bitshuffle_be_i2	[21, 21]	357818135
+dataset	/filters/bitshuffle_f8	[21, 21]	2150088776
+dataset	/filters/bitshuffle_i4	[21, 21]	2825990857
+dataset	/filters/bitshuffle_lz4_be_i2	[21, 21]	357818135
+dataset	/filters/bitshuffle_lz4_f8	[21, 21]	2150088776
+dataset	/filters/bitshuffle_lz4_i4	[21, 21]	2825990857
+dataset	/filters/bitshuffle_lz4_u1	[21, 21]	2020296616
+dataset	/filters/bitshuffle_u1	[21, 21]	2020296616
+dataset	/filters/bitshuffle_zstd_be_i2	[21, 21]	357818135
+dataset	/filters/bitshuffle_zstd_f8	[21, 21]	2150088776
+dataset	/filters/bitshuffle_zstd_i4	[21, 21]	2825990857
+dataset	/filters/bitshuffle_zstd_u1	[21, 21]	2020296616
+dataset	/filters/fletcher32_be_i2	[21, 21]	357818135
+dataset	/filters/fletcher32_f8	[21, 21]	2150088776
+dataset	/filters/fletcher32_i4	[21, 21]	2825990857
+dataset	/filters/fletcher32_u1	[21, 21]	2020296616
+dataset	/filters/gzip_be_i2	[21, 21]	357818135
+dataset	/filters/gzip_f8	[21, 21]	2150088776
+dataset	/filters/gzip_i4	[21, 21]	2825990857
+dataset	/filters/gzip_u1	[21, 21]	2020296616
+dataset	/filters/lz4_be_i2	[21, 21]	357818135
+dataset	/filters/lz4_f8	[21, 21]	2150088776
+dataset	/filters/lz4_i4	[21, 21]	2825990857
+dataset	/filters/lz4_u1	[21, 21]	2020296616
+dataset	/filters/lzf_be_i2	[21, 21]	357818135
+dataset	/filters/lzf_f8	[21, 21]	2150088776
+dataset	/filters/lzf_i4	[21, 21]	2825990857
+dataset	/filters/lzf_shuffle_be_i2	[21, 21]	357818135
+dataset	/filters/lzf_shuffle_f8	[21, 21]	2150088776
+dataset	/filters/lzf_shuffle_i4	[21, 21]	2825990857
+dataset	/filters/lzf_shuffle_u1	[21, 21]	2020296616
+dataset	/filters/lzf_u1	[21, 21]	2020296616
+dataset	/filters/nbit_be	[20]	3217010753
+dataset	/filters/nbit_compound	[20]	3102429313
+dataset	/filters/nbit_le	[20]	1799661056
+dataset	/filters/noise	[30, 30]	1948620691
+dataset	/filters/scaleoffset0_be_i2	[21, 21]	357818135
+dataset	/filters/scaleoffset0_fill_be_i2	[21, 21]	825718069
+dataset	/filters/scaleoffset0_fill_i4	[21, 21]	3828973451
+dataset	/filters/scaleoffset0_fill_u1	[21, 21]	3936184408
+dataset	/filters/scaleoffset0_i4	[21, 21]	2825990857
+dataset	/filters/scaleoffset0_u1	[21, 21]	2020296616
+dataset	/filters/scaleoffset2_f8	[21, 21]	2150088776
+dataset	/filters/scaleoffset2_fill_f8	[21, 21]	57801850
+dataset	/filters/scaleoffset4_f8	[21, 21]	2150088776
+dataset	/filters/scaleoffset4_fill_f8	[21, 21]	57801850
+dataset	/filters/scaleoffset9_be_i2	[21, 21]	357818135
+dataset	/filters/scaleoffset9_fill_be_i2	[21, 21]	825718069
+dataset	/filters/scaleoffset9_fill_i4	[21, 21]	3828973451
+dataset	/filters/scaleoffset9_fill_u1	[21, 21]	3936184408
+dataset	/filters/scaleoffset9_i4	[21, 21]	2825990857
+dataset	/filters/scaleoffset9_u1	[21, 21]	2020296616
+dataset	/filters/shuffle_be_i2	[21, 21]	357818135
+dataset	/filters/shuffle_f8	[21, 21]	2150088776
+dataset	/filters/shuffle_i4	[21, 21]	2825990857
+dataset	/filters/shuffle_u1	[21, 21]	2020296616
+dataset	/filters/szip_ec16_be_i2	[21, 21]	357818135
+dataset	/filters/szip_ec16_f8	[21, 21]	2150088776
+dataset	/filters/szip_ec16_i4	[21, 21]	2825990857
+dataset	/filters/szip_ec16_u1	[21, 21]	2020296616
+dataset	/filters/szip_nn32_be_i2	[21, 21]	357818135
+dataset	/filters/szip_nn32_f8	[21, 21]	2150088776
+dataset	/filters/szip_nn32_i4	[21, 21]	2825990857
+dataset	/filters/szip_nn32_u1	[21, 21]	2020296616
+dataset	/filters/szip_nn8_be_i2	[21, 21]	357818135
+dataset	/filters/szip_nn8_f8	[21, 21]	2150088776
+dataset	/filters/szip_nn8_i4	[21, 21]	2825990857
+dataset	/filters/szip_nn8_u1	[21, 21]	2020296616
+dataset	/filters/szip_noise_be_i2	[8, 64]	486604945
+dataset	/filters/szip_noise_f8	[8, 64]	3806171260
+dataset	/filters/szip_noise_i4	[8, 64]	2687988071
+dataset	/filters/szip_noise_u1	[8, 64]	2554115301
+dataset	/filters/szip_zeros_be_i2	[200, 100]	2982959305
+dataset	/filters/szip_zeros_f8	[200, 100]	2162334040
+dataset	/filters/szip_zeros_i4	[200, 100]	2528827852
+dataset	/filters/szip_zeros_u1	[200, 100]	709335313
+dataset	/filters/zstd_be_i2	[21, 21]	357818135
+dataset	/filters/zstd_f8	[21, 21]	2150088776
+dataset	/filters/zstd_i4	[21, 21]	2825990857
+dataset	/filters/zstd_u1	[21, 21]	2020296616
+dataset	/groups/hard/leaf	[]	654825492
+dataset	/groups/n0000/leaf	[]	1696784233
+dataset	/groups/n0001/leaf	[]	2844319735
+dataset	/groups/n0003/leaf	[]	3954038922
+dataset	/groups/n0004/leaf	[]	3781742995
+dataset	/groups/n0005/leaf	[]	767742221
+dataset	/groups/n0006/leaf	[]	2739787502
+dataset	/groups/n0007/leaf	[]	1877464688
+dataset	/groups/n0008/leaf	[]	3066545372
+dataset	/groups/n0009/leaf	[]	2054014018
+dataset	/groups/n0010/leaf	[]	4108501921
+dataset	/groups/n0011/leaf	[]	944292671
+dataset	/groups/n0012/leaf	[]	848153126
+dataset	/groups/n0013/leaf	[]	4264020664
+dataset	/groups/n0014/leaf	[]	1890110811
+dataset	/groups/n0015/leaf	[]	3154300357
+dataset	/groups/n0016/leaf	[]	429518402
+dataset	/groups/n0017/leaf	[]	3576950492
+dataset	/groups/n0018/leaf	[]	1539107135
+dataset	/groups/n0019/leaf	[]	2534861217
+dataset	/groups/日本語	[]	2844319735
+dataset	/ordered/apple	[]	767742221
+dataset	/ordered/mango	[]	767742221
+dataset	/ordered/zebra	[]	767742221
+dataset	/storage/both	[23, 31]	3175869076
+dataset	/storage/chunked	[37, 29]	2744943359
+dataset	/storage/compact	[9, 29]	2789797877
+dataset	/storage/contiguous	[37, 29]	2744943359
+dataset	/storage/deep	[3, 4, 5, 100]	3213928063
+dataset	/storage/fill_text	[3]	2025796290
+dataset	/storage/grown	[21, 25]	527189261
+dataset	/storage/many_chunks	[5000]	1851722443
+dataset	/storage/sparse	[100, 90]	3118721733
+dataset	/storage/unwritten	[50, 5]	3793893233
+dataset	/storage/unwritten_chunked	[50, 5]	1060133109
+dataset	/types/array	[2, 3, 4]	448453579
+dataset	/types/bits	[5]	338797321
+dataset	/types/bool	[2, 2]	4009724143
+dataset	/types/complex	[6]	2176916981
+dataset	/types/compound	[5]	3989782458
+dataset	/types/compound_chunked	[5]	3989782458
+dataset	/types/datetime	[4]	2432700938
+dataset	/types/empty	empty
+dataset	/types/enum	[3]	1259060020
+dataset	/types/f2be	[4, 6]	1617542358
+dataset	/types/f2le	[4, 6]	787003551
+dataset	/types/f4be	[4, 6]	1005536552
+dataset	/types/f4le	[4, 6]	442694685
+dataset	/types/f8be	[4, 6]	3303238969
+dataset	/types/f8le	[4, 6]	3510461664
+dataset	/types/fixed	[3]	2520608023
+dataset	/types/i1be	[4, 6]	837552369
+dataset	/types/i1le	[4, 6]	4110411779
+dataset	/types/i2be	[4, 6]	2494127821
+dataset	/types/i2le	[4, 6]	3754459899
+dataset	/types/i4be	[4, 6]	2139641918
+dataset	/types/i4le	[4, 6]	291721632
+dataset	/types/i8be	[4, 6]	4243648058
+dataset	/types/i8le	[4, 6]	2638335114
+dataset	/types/odd_float	[12]	3088234348
+dataset	/types/odd_int	[12]	1201508339
+dataset	/types/opaque	[2]	2358188843
+dataset	/types/reference	[2]	1239722682
+dataset	/types/region	[1]	219536939
+dataset	/types/scalar	[]	227844599
+dataset	/types/scalar_text	[]	1554776186
+dataset	/types/u1be	[4, 6]	3381681149
+dataset	/types/u1le	[4, 6]	3698420458
+dataset	/types/u2be	[4, 6]	178457283
+dataset	/types/u2le	[4, 6]	3664664541
+dataset	/types/u4be	[4, 6]	2832341830
+dataset	/types/u4le	[4, 6]	289442511
+dataset	/types/u8be	[4, 6]	4109210271
+dataset	/types/u8le	[4, 6]	3324029990
+dataset	/types/uses_named	[2]	562631430
+dataset	/types/utf8	[3]	1538012608
+dataset	/types/vlen	[4]	2286363658
+dataset	/types/vlen_ascii	[2, 2]	1036687887
+dataset	/types/vlen_chunked	[30]	3858190182
+dataset	/types/vlen_text	[4]	2169343318
+dataset	/types/zero	[0, 5]	0
+link	/	attributes
+link	/	filters
+link	/	groups
+link	/	named
+link	/	ordered
+link	/	storage
+link	/	types
+link	/attributes	many
+link	/filters	all_be_i2
+link	/filters	all_f8
+link	/filters	all_i4
+link	/filters	all_u1
+link	/filters	bitshuffle_be_i2
+link	/filters	bitshuffle_f8
+link	/filters	bitshuffle_i4
+link	/filters	bitshuffle_lz4_be_i2
+link	/filters	bitshuffle_lz4_f8
+link	/filters	bitshuffle_lz4_i4
+link	/filters	bitshuffle_lz4_u1
+link	/filters	bitshuffle_u1
+link	/filters	bitshuffle_zstd_be_i2
+link	/filters	bitshuffle_zstd_f8
+link	/filters	bitshuffle_zstd_i4
+link	/filters	bitshuffle_zstd_u1
+link	/filters	fletcher32_be_i2
+link	/filters	fletcher32_f8
+link	/filters	fletcher32_i4
+link	/filters	fletcher32_u1
+link	/filters	gzip_be_i2
+link	/filters	gzip_f8
+link	/filters	gzip_i4
+link	/filters	gzip_u1
+link	/filters	lz4_be_i2
+link	/filters	lz4_f8
+link	/filters	lz4_i4
+link	/filters	lz4_u1
+link	/filters	lzf_be_i2
+link	/filters	lzf_f8
+link	/filters	lzf_i4
+link	/filters	lzf_shuffle_be_i2
+link	/filters	lzf_shuffle_f8
+link	/filters	lzf_shuffle_i4
+link	/filters	lzf_shuffle_u1
+link	/filters	lzf_u1
+link	/filters	nbit_be
+link	/filters	nbit_compound
+link	/filters	nbit_le
+link	/filters	noise
+link	/filters	scaleoffset0_be_i2
+link	/filters	scaleoffset0_fill_be_i2
+link	/filters	scaleoffset0_fill_i4
+link	/filters	scaleoffset0_fill_u1
+link	/filters	scaleoffset0_i4
+link	/filters	scaleoffset0_u1
+link	/filters	scaleoffset2_f8
+link	/filters	scaleoffset2_fill_f8
+link	/filters	scaleoffset4_f8
+link	/filters	scaleoffset4_fill_f8
+link	/filters	scaleoffset9_be_i2
+link	/filters	scaleoffset9_fill_be_i2
+link	/filters	scaleoffset9_fill_i4
+link	/filters	scaleoffset9_fill_u1
+link	/filters	scaleoffset9_i4
+link	/filters	scaleoffset9_u1
+link	/filters	shuffle_be_i2
+link	/filters	shuffle_f8
+link	/filters	shuffle_i4
+link	/filters	shuffle_u1
+link	/filters	szip_ec16_be_i2
+link	/filters	szip_ec16_f8
+link	/filters	szip_ec16_i4
+link	/filters	szip_ec16_u1
+link	/filters	szip_nn32_be_i2
+link	/filters	szip_nn32_f8
+link	/filters	szip_nn32_i4
+link	/filters	szip_nn32_u1
+link	/filters	szip_nn8_be_i2
+link	/filters	szip_nn8_f8
+link	/filters	szip_nn8_i4
+link	/filters	szip_nn8_u1
+link	/filters	szip_noise_be_i2
+link	/filters	szip_noise_f8
+link	/filters	szip_noise_i4
+link	/filters	szip_noise_u1
+link	/filters	szip_zeros_be_i2
+link	/filters	szip_zeros_f8
+link	/filters	szip_zeros_i4
+link	/filters	szip_zeros_u1
+link	/filters	zstd_be_i2
+link	/filters	zstd_f8
+link	/filters	zstd_i4
+link	/filters	zstd_u1
+link	/groups	dangling -> /nowhere
+link	/groups	empty
+link	/groups	external -> other.h5:/x/y
+link	/groups	hard
+link	/groups	n0000
+link	/groups	n0001
+link	/groups	n0002
+link	/groups	n0003
+link	/groups	n0004
+link	/groups	n0005
+link	/groups	n0006
+link	/groups	n0007
+link	/groups	n0008
+link	/groups	n0009
+link	/groups	n0010
+link	/groups	n0011
+link	/groups	n0012
+link	/groups	n0013
+link	/groups	n0014
+link	/groups	n0015
+link	/groups	n0016
+link	/groups	n0017
+link	/groups	n0018
+link	/groups	n0019
+link	/groups	relative -> n0001/leaf
+link	/groups	soft -> /types/i4le
+link	/groups	日本語
+link	/groups/hard	leaf
+link	/groups/hard	loop
+link	/groups/n0000	leaf
+link	/groups/n0001	leaf
+link	/groups/n0003	leaf
+link	/groups/n0004	leaf
+link	/groups/n0005	leaf
+link	/groups/n0006	leaf
+link	/groups/n0007	leaf
+link	/groups/n0008	leaf
+link	/groups/n0009	leaf
+link	/groups/n0010	leaf
+link	/groups/n0011	leaf
+link	/groups/n0012	leaf
+link	/groups/n0013	leaf
+link	/groups/n0014	leaf
+link	/groups/n0015	leaf
+link	/groups/n0016	leaf
+link	/groups/n0017	leaf
+link	/groups/n0018	leaf
+link	/groups/n0019	leaf
+link	/ordered	apple
+link	/ordered	mango
+link	/ordered	zebra
+link	/storage	both
+link	/storage	chunked
+link	/storage	compact
+link	/storage	contiguous
+link	/storage	deep
+link	/storage	fill_text
+link	/storage	grown
+link	/storage	many_chunks
+link	/storage	sparse
+link	/storage	unwritten
+link	/storage	unwritten_chunked
+link	/types	array
+link	/types	bits
+link	/types	bool
+link	/types	complex
+link	/types	compound
+link	/types	compound_chunked
+link	/types	datetime
+link	/types	empty
+link	/types	enum
+link	/types	f2be
+link	/types	f2le
+link	/types	f4be
+link	/types	f4le
+link	/types	f8be
+link	/types	f8le
+link	/types	fixed
+link	/types	i1be
+link	/types	i1le
+link	/types	i2be
+link	/types	i2le
+link	/types	i4be
+link	/types	i4le
+link	/types	i8be
+link	/types	i8le
+link	/types	odd_float
+link	/types	odd_int
+link	/types	opaque
+link	/types	reference
+link	/types	region
+link	/types	scalar
+link	/types	scalar_text
+link	/types	u1be
+link	/types	u1le
+link	/types	u2be
+link	/types	u2le
+link	/types	u4be
+link	/types	u4le
+link	/types	u8be
+link	/types	u8le
+link	/types	uses_named
+link	/types	utf8
+link	/types	vlen
+link	/types	vlen_ascii
+link	/types	vlen_chunked
+link	/types	vlen_text
+link	/types	zero

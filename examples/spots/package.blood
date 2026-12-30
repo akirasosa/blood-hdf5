@@ -1,0 +1,6 @@
+/// `spots`: finds diffraction spots in the images of an X-ray or electron detector.
+Package {
+    name: "spots"
+    entry: "spots.main"
+    deps: [Dep { name: "hdf5", caps: [.Fs] }]
+}
