@@ -105,12 +105,15 @@ the rest of the code. None of them caused a crash or a hang. In another 30,000, 
 
 ## Speed
 
-On one core of a 2.1 GHz Xeon:
+Opening a file and reading it image by image into numbers, on one core of a 2.3 GHz Xeon:
 
 | | blood-hdf5 | h5py |
 |---|---|---|
-| 3 images of 18 megapixels, Bitshuffle and LZ4 | 123 ms | 95 ms |
-| 50 images of 1 megapixel, shuffle and gzip | 89 ms | 455 ms |
+| 3 images of 18 megapixels, Bitshuffle and LZ4 | 56 ms | 69 ms |
+| 50 images of 1 megapixel, shuffle and gzip | 81 ms | 347 ms |
+
+These are medians with the files already in memory. h5py used the wheels from PyPI, whose Bitshuffle is
+built for older processors (SSE2), while Blood builds for AVX2.
 
 ## Examples
 

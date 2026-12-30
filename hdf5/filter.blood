@@ -65,6 +65,16 @@ priv fn unshuffle(d: [u8], width: u64) -> Vec<u8> {
     if width <= 1 || width > d.len() { return d.to_vec() }
     let n = d.len() / width
     let out: Vec<u8> = Vec.filled(d.len(), 0)
+    let whole = n * width
+    join_bytes(d[0..whole], width, mut out[0..whole])
+    for i in whole..d.len() { out[i] = d[i] }
+    out
+}
+
+/// Turns `width` planes of bytes into values, which get one byte from each. Knowing that the lengths
+/// match lets the compiler use vector instructions.
+priv fn join_bytes(d: [u8], width: u64, mut out: [u8]) requires width > 0 && out.len == d.len {
+    let n = d.len() / width
     if width == 2 {
         let (a, b) = (d[0..n], d[n..2 * n])
         for i in 0..n { out[2 * i] = a[i]; out[2 * i + 1] = b[i] }
@@ -77,8 +87,6 @@ priv fn unshuffle(d: [u8], width: u64) -> Vec<u8> {
             for i in 0..n { out[width * i + b] = from[i] }
         }
     }
-    for i in n * width..d.len() { out[i] = d[i] }
-    out
 }
 
 priv fn shuffle(d: [u8], width: u64) -> Vec<u8> {

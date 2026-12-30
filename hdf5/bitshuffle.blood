@@ -26,13 +26,14 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
     // Values up to the last multiple of 8 are in planes, even when they don't fill a block.
     let whole = n / 8 * 8
     let planes: Vec<u8> = []
+    let bytes: Vec<u8> = Vec.filled(std.num.min(block, whole) * width, 0)
     let done: u64 = 0
     while done < whole {
         let count = std.num.min(block, whole - done)
         let size = count * width
         let to = done * width
         if method == 0 {
-            unshuffle_bits(span(d, next, size)?, width, mut out[to..to + size])
+            unshuffle_bits(span(d, next, size)?, width, mut bytes.items.slice_mut(0, size), mut out[to..to + size])
             next += size
         } else {
             let packed = span(d, next + 4, big(d, next, 4)?)?
@@ -46,7 +47,7 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
                 let _ = std.compress.zstd.decompress_into(packed, size, mut planes) catch { _ => fail Error.Corrupt { at } }
                 if planes.len() != size { fail Error.Corrupt { at } }
             }
-            unshuffle_bits(planes, width, mut out[to..to + size])
+            unshuffle_bits(planes, width, mut bytes.items.slice_mut(0, size), mut out[to..to + size])
         }
         done += count
     }
@@ -56,29 +57,77 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
 }
 
 /// Turns bit planes back into values of `width` bytes. The number of values is a multiple of 8.
-priv fn unshuffle_bits(planes: [u8], width: u64, mut out: [u8]) {
-    let stride = out.len() / width / 8
-    if width == 2 {
-        for j in 0..stride {
-            let a = transpose(gather(planes, j, stride))
-            let b = transpose(gather(planes, j + 8 * stride, stride))
-            std.bytes.store_u64_le_slice(mut out, 16 * j, spread(a & 0xffff_ffff) | (spread(b & 0xffff_ffff) << 8))
-            std.bytes.store_u64_le_slice(mut out, 16 * j + 8, spread(a >> 32) | (spread(b >> 32) << 8))
-        }
-        return
+/// `bytes` is working space of the same length as `out`.
+priv fn unshuffle_bits(planes: [u8], width: u64, mut bytes: [u8], mut out: [u8]) {
+    let n = out.len() / width
+    for b in 0..width { join_bits(planes[b * n..(b + 1) * n], mut bytes[b * n..(b + 1) * n]) }
+    join_bytes(bytes, width, mut out)
+}
+
+/// Turns 8 planes of bits into bytes: bit `i` of plane `k` becomes bit `k` of byte `i`.
+priv fn join_bits(planes: [u8], mut out: [u8]) {
+    let stride = out.len() / 8
+    let j: u64 = 0
+    while j + 32 <= stride {
+        let a0 = std.simd.u8x32.load(planes, j)
+        let a1 = std.simd.u8x32.load(planes, j + stride)
+        let a2 = std.simd.u8x32.load(planes, j + 2 * stride)
+        let a3 = std.simd.u8x32.load(planes, j + 3 * stride)
+        let a4 = std.simd.u8x32.load(planes, j + 4 * stride)
+        let a5 = std.simd.u8x32.load(planes, j + 5 * stride)
+        let a6 = std.simd.u8x32.load(planes, j + 6 * stride)
+        let a7 = std.simd.u8x32.load(planes, j + 7 * stride)
+        // Transposes 8x8 bit matrices, 32 at a time, by swapping groups of 4 bits, then 2, then 1.
+        // Taking bytes in turn also puts the 8 bytes of each matrix next to each other.
+        let (b0, b1) = weave(a0, a4, 4, 0x0f)
+        let (b2, b3) = weave(a1, a5, 4, 0x0f)
+        let (b4, b5) = weave(a2, a6, 4, 0x0f)
+        let (b6, b7) = weave(a3, a7, 4, 0x0f)
+        let (c0, c1) = weave(b0, b4, 2, 0x33)
+        let (c2, c3) = weave(b1, b5, 2, 0x33)
+        let (c4, c5) = weave(b2, b6, 2, 0x33)
+        let (c6, c7) = weave(b3, b7, 2, 0x33)
+        let (d0, d1) = weave(c0, c4, 1, 0x55)
+        let (d2, d3) = weave(c1, c5, 1, 0x55)
+        let (d4, d5) = weave(c2, c6, 1, 0x55)
+        let (d6, d7) = weave(c3, c7, 1, 0x55)
+        let to = 8 * j
+        std.simd.u8x32.store(d0, mut out, to)
+        std.simd.u8x32.store(d1, mut out, to + 32)
+        std.simd.u8x32.store(d2, mut out, to + 64)
+        std.simd.u8x32.store(d3, mut out, to + 96)
+        std.simd.u8x32.store(d4, mut out, to + 128)
+        std.simd.u8x32.store(d5, mut out, to + 160)
+        std.simd.u8x32.store(d6, mut out, to + 192)
+        std.simd.u8x32.store(d7, mut out, to + 224)
+        j += 32
     }
-    for b in 0..width {
-        for j in 0..stride {
-            let t = transpose(gather(planes, j + 8 * b * stride, stride))
-            for k in 0..8 { out[(8 * j + k) * width + b] = (t >> (8 * k)).to_u8() }
-        }
+    while j < stride {
+        std.bytes.store_u64_le_slice(mut out, 8 * j, transpose(gather(planes, j, stride)))
+        j += 1
     }
 }
 
-/// Puts a zero byte after each of four bytes.
-@inline priv fn spread(v: u64) -> u64 {
-    let x = (v | (v << 16)) & 0x0000_ffff_0000_ffff
-    (x | (x << 8)) & 0x00ff_00ff_00ff_00ff
+/// Swaps the high bits of each byte of `a` with the low bits of the same byte of `b`, in groups of
+/// `shift` bits, and then takes bytes from the two in turn.
+@inline(always) priv fn weave(a: simd<u8, 32>, b: simd<u8, 32>, shift: u8, mask: u8) -> (simd<u8, 32>, simd<u8, 32>) {
+    let t = ((a >> shift) ^ b) & mask
+    zip(a ^ (t << shift), b ^ t)
+}
+
+/// Takes bytes from `a` and `b` in turn.
+@inline(always) priv fn zip(a: simd<u8, 32>, b: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let (x, y) = (std.simd.u8x32.to_array(a), std.simd.u8x32.to_array(b))
+    (
+        std.simd.u8x32.from_array([
+            x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7],
+            x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15],
+        ]),
+        std.simd.u8x32.from_array([
+            x[16], y[16], x[17], y[17], x[18], y[18], x[19], y[19], x[20], y[20], x[21], y[21], x[22], y[22], x[23], y[23],
+            x[24], y[24], x[25], y[25], x[26], y[26], x[27], y[27], x[28], y[28], x[29], y[29], x[30], y[30], x[31], y[31],
+        ]),
+    )
 }
 
 @inline priv fn gather(planes: [u8], at: u64, stride: u64) -> u64 {

@@ -67,12 +67,15 @@ pub trait Element {
     priv fn from_float(v: f64) -> Option<Self>
     /// Whether [[Element.load]] reads values of this type.
     priv fn is_native(t: Datatype) -> bool
+    /// The bytes that a value takes.
+    priv fn width() -> u64
     priv fn load(d: [u8], at: u64) -> Self
     priv fn store(mut out: Vec<u8>, v: Self)
     priv fn datatype() -> Datatype
 }
 
 impl Element for u8 {
+    @inline fn width() -> u64 { 1 }
     fn from_int(v: u64, negative: bool) -> Option<u8> { if negative || v > std.u8.MAX.to_u64() { .None } else { .Some(v.to_u8()) } }
     fn from_float(_v: f64) -> Option<u8> { .None }
     fn is_native(t: Datatype) -> bool { t == Datatype.int(1, false) }
@@ -82,6 +85,7 @@ impl Element for u8 {
 }
 
 impl Element for u16 {
+    @inline fn width() -> u64 { 2 }
     fn from_int(v: u64, negative: bool) -> Option<u16> { if negative || v > std.u16.MAX.to_u64() { .None } else { .Some(v.to_u16()) } }
     fn from_float(_v: f64) -> Option<u16> { .None }
     fn is_native(t: Datatype) -> bool { t == Datatype.int(2, false) }
@@ -91,6 +95,7 @@ impl Element for u16 {
 }
 
 impl Element for u32 {
+    @inline fn width() -> u64 { 4 }
     fn from_int(v: u64, negative: bool) -> Option<u32> { if negative || v > std.u32.MAX.to_u64() { .None } else { .Some(v.to_u32()) } }
     fn from_float(_v: f64) -> Option<u32> { .None }
     fn is_native(t: Datatype) -> bool { t == Datatype.int(4, false) }
@@ -100,6 +105,7 @@ impl Element for u32 {
 }
 
 impl Element for u64 {
+    @inline fn width() -> u64 { 8 }
     fn from_int(v: u64, negative: bool) -> Option<u64> { if negative { .None } else { .Some(v) } }
     fn from_float(_v: f64) -> Option<u64> { .None }
     fn is_native(t: Datatype) -> bool { t == Datatype.int(8, false) }
@@ -109,6 +115,7 @@ impl Element for u64 {
 }
 
 impl Element for i8 {
+    @inline fn width() -> u64 { 1 }
     fn from_int(v: u64, negative: bool) -> Option<i8> {
         let fits = if negative { v.to_i64() >= std.i8.MIN.to_i64() } else { v <= std.i8.MAX.to_u64() }
         if fits { .Some(v.to_i8()) } else { .None }
@@ -121,6 +128,7 @@ impl Element for i8 {
 }
 
 impl Element for i16 {
+    @inline fn width() -> u64 { 2 }
     fn from_int(v: u64, negative: bool) -> Option<i16> {
         let fits = if negative { v.to_i64() >= std.i16.MIN.to_i64() } else { v <= std.i16.MAX.to_u64() }
         if fits { .Some(v.to_i16()) } else { .None }
@@ -133,6 +141,7 @@ impl Element for i16 {
 }
 
 impl Element for i32 {
+    @inline fn width() -> u64 { 4 }
     fn from_int(v: u64, negative: bool) -> Option<i32> {
         let fits = if negative { v.to_i64() >= std.i32.MIN.to_i64() } else { v <= std.i32.MAX.to_u64() }
         if fits { .Some(v.to_i32()) } else { .None }
@@ -145,6 +154,7 @@ impl Element for i32 {
 }
 
 impl Element for i64 {
+    @inline fn width() -> u64 { 8 }
     fn from_int(v: u64, negative: bool) -> Option<i64> { if !negative && v >> 63 == 1 { .None } else { .Some(v.to_i64()) } }
     fn from_float(_v: f64) -> Option<i64> { .None }
     fn is_native(t: Datatype) -> bool { t == Datatype.int(8, true) }
@@ -154,6 +164,7 @@ impl Element for i64 {
 }
 
 impl Element for f32 {
+    @inline fn width() -> u64 { 4 }
     fn from_int(v: u64, negative: bool) -> Option<f32> { .Some(if negative { v.to_i64().to_f32() } else { v.to_f32() }) }
     fn from_float(v: f64) -> Option<f32> { .Some(v.to_f32()) }
     fn is_native(t: Datatype) -> bool { t == Datatype.float(4) }
@@ -163,6 +174,7 @@ impl Element for f32 {
 }
 
 impl Element for f64 {
+    @inline fn width() -> u64 { 8 }
     fn from_int(v: u64, negative: bool) -> Option<f64> { .Some(if negative { v.to_i64().to_f64() } else { v.to_f64() }) }
     fn from_float(v: f64) -> Option<f64> { .Some(v) }
     fn is_native(t: Datatype) -> bool { t == Datatype.float(8) }
@@ -172,6 +184,7 @@ impl Element for f64 {
 }
 
 impl Element for bool {
+    @inline fn width() -> u64 { 1 }
     fn from_int(v: u64, _negative: bool) -> Option<bool> { if v > 1 { .None } else { .Some(v == 1) } }
     fn from_float(_v: f64) -> Option<bool> { .None }
     fn is_native(_t: Datatype) -> bool { false }
@@ -185,13 +198,10 @@ impl Element for bool {
 /// Integers and enums become any type they fit in, and otherwise fail with `OutOfRange`. Floats
 /// become `f32` or `f64`, rounded if needed, but never integers. Other types fail with `Mismatch`.
 pub fn Array.values<T: Element + std.Storable>(a: Array) -> Vec<T> fails { Error } {
+    if Element.is_native<T>(a.datatype) { return load_all<T>(a.bytes) }
     let n = a.len()
     let out: Vec<T> = Vec.with_capacity<T>(n)
     let size = a.datatype.size()
-    if Element.is_native<T>(a.datatype) {
-        for i in 0..n { out.push(Element.load<T>(a.bytes, i * size)) }
-        return out
-    }
     let t = a.datatype.clone()
     if t is .Enum { of, .. } { let base = of.view().to_owned(); t = base }
     match t {
@@ -210,6 +220,15 @@ pub fn Array.values<T: Element + std.Storable>(a: Array) -> Vec<T> fails { Error
         }
         _ => fail Error.Mismatch,
     }
+    out
+}
+
+/// Reads elements that are stored as little-endian values of type `T`.
+priv fn load_all<T: Element + std.Storable>(d: [u8]) -> Vec<T> {
+    // As the width is known when compiling, this loop becomes vector instructions.
+    let n = d.len() / Element.width<T>()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    for i in 0..n { out.push(Element.load<T>(d, i * Element.width<T>())) }
     out
 }
 
