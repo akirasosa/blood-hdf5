@@ -4,7 +4,7 @@ Reads and writes [HDF5](https://www.hdfgroup.org/solutions/hdf5/) files in pure
 [Blood](https://blood-lang.org), without the C library.
 
 ```
-blood pkg add github:akirasosa/blood-hdf5@v0.1.0
+blood pkg add github:akirasosa/blood-hdf5@v0.1.0 --name hdf5 --caps Fs
 ```
 
 ## Reading
