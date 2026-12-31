@@ -110,11 +110,11 @@ priv fn dataset_at(d: [u8], header: u64) -> Dataset fails { Error } {
         if m.kind == DATASPACE {
             space = .Some(read_space(d, m.at)?)
         } else if m.kind == DATATYPE {
-            datatype = .Some(read_datatype(d, m.at)?)
+            datatype = .Some(read_datatype(within(d, m), m.at)?)
         } else if m.kind == FILL {
-            fill = read_fill(d, m.at)?
+            fill = read_fill(within(d, m), m.at)?
         } else if m.kind == OLD_FILL && fill.is_empty() {
-            fill = span(d, m.at + 4, uint(d, m.at, 4)?)?.to_vec()
+            fill = span(within(d, m), m.at + 4, uint(d, m.at, 4)?)?.to_vec()
         } else if m.kind == LAYOUT {
             stored = .Some(read_layout(d, m.at)?)
         } else if m.kind == FILTERS {

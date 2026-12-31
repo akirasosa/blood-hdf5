@@ -81,9 +81,10 @@ a process with limits on time and memory.
 `File.with_max_bytes` limits the size of the values that one read returns, by default to 16 GiB. The
 memory used can be several times that, most of all for many short texts.
 
-A virtual dataset can name any file on the computer, and reading it opens that file, as in the HDF5
-library. `File.virtual_files` lists the names first. Virtual datasets are the only reason
-that the package asks for the `.Fs` capability.
+A virtual dataset can name any file on the computer, and `File.read_virtual` opens that file, as in the
+HDF5 library. `File.virtual_files` lists the names in the dataset, but those files can lead to others.
+So use `File.read_virtual` on such a dataset only in a process that can't open anything private.
+`File.read` never opens a file. The programs in `examples` follow links and virtual datasets.
 
 ## Tests
 

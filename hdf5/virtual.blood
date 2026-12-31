@@ -25,9 +25,12 @@ priv const MAX_LEVELS: u64 = 8
 priv const MAX_NESTED: u64 = 200_000
 
 /// Reads all values of a dataset, like [[File.read]], but also those of a virtual dataset.
-/// `folder` is the folder of this file, where the files it names are looked for. As in the HDF5
-/// library, those names can lead anywhere, so check them first with [[File.virtual_files]] if you
-/// don't trust the file. A file that isn't at its absolute path is looked for in `folder` too.
+/// `folder` is the folder of this file, where the files it names are looked for. A file that isn't at
+/// its absolute path is looked for there too.
+///
+/// As in the HDF5 library, the names can lead anywhere, and [[File.virtual_files]] doesn't list all of
+/// them. For a file that you don't trust, use this only in a process that can't open anything private.
+///
 /// Values whose source is missing become the fill value, without an error.
 ///
 /// The source files are mapped into memory, so they must not be cut short while this runs.
@@ -53,8 +56,11 @@ pub fn File.virtual_dims(f: File, ds: Dataset, folder: str) -> Vec<u64> needs { 
     f.resolve_mappings(ds, folder, 0, mut left)?.1
 }
 
-/// Lists the files that a virtual dataset takes values from. A `.` stands for this file, and a `%b`
-/// for a number that counts up from 0.
+/// Lists the files that a virtual dataset names. A `.` stands for this file, and a `%b` for a number
+/// that counts up from 0.
+///
+/// Reading can open more files than these: a source can be a link into another file, or a virtual
+/// dataset itself.
 pub fn File.virtual_files(f: File, ds: Dataset) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
     for m in mappings(f.bytes, ds)? { if !out.contains(m.file) { out.push(m.file.clone()) } }
@@ -210,7 +216,7 @@ priv fn File.fill_in(f: File, other: File, ds: Dataset, m: Mapping, dims: [u64],
         return other.fill_from(ds, same, dims, folder, start, count, level + 1, mut left, mut out)?
     }
     let from = other.dataset(m.path) catch { Error.NotFound => return, _ => ? }
-    if from.datatype.is_variable() { fail Error.Unsupported { feature: .VirtualDataset } }
+    if from.null || from.datatype.is_variable() { fail Error.Unsupported { feature: .VirtualDataset } }
     let (inner, shape) = other.resolve_mappings(from, folder, level + 1, mut left)?
     let source = steps_for(m.from, shape)?
     let target = steps_for(m.to, dims)?
@@ -322,7 +328,7 @@ priv fn mappings(d: [u8], ds: Dataset) -> Vec<Mapping> fails { Error } {
 }
 
 priv fn read_name(d: [u8], mut at: u64) -> str fails { Error } {
-    let name = until_nul(span(d, at, d.len() - at)?)
+    let name = name_at(d, at)?
     // As long as a path can be. Many mappings can share one name, so longer ones could fill the memory.
     if name.len() > 4096 { fail Error.TooLarge }
     at += name.len() + 1

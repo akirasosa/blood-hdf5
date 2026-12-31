@@ -49,6 +49,13 @@ def damage(rng, data, places):
     if rng.random() < 0.05:
         del data[rng.randrange(len(data)) :]
         return
+    if rng.random() < 0.05:
+        # Names that nothing ends before the file does.
+        start = rng.choice(places or [0]) + rng.randrange(300)
+        end = start + rng.randrange(200)
+        data[start:end] = data[start:end].replace(b"\0", b"\1")
+        del data[end:]
+        return
     for _ in range(rng.choice([1, 1, 2, 5, 30])):
         # Mostly near the start of a structure, where sizes and addresses are.
         if places and rng.random() < 0.8:

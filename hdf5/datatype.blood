@@ -196,7 +196,7 @@ priv fn nested(d: [u8], at: u64, depth: u64) -> (Datatype, u64) fails { Error } 
             if of.size() != size { fail Error.Corrupt { at } }
             let names: Vec<str> = []
             for _ in 0..bits & 0xffff {
-                let name = until_nul(span(d, next, d.len() - next)?)
+                let name = name_at(d, next)?
                 names.push(name_of(name))
                 next += if version < 3 { pad8(name.len() + 1) } else { name.len() + 1 }
             }
@@ -244,7 +244,7 @@ priv fn compound(d: [u8], body: u64, size: u64, count: u64, version: u64, depth:
     let at = body
     for _ in 0..count {
         let start = at
-        let name = until_nul(span(d, at, d.len() - at)?)
+        let name = name_at(d, at)?
         at += if version < 3 { pad8(name.len() + 1) } else { name.len() + 1 }
         let width = if version < 3 { 4u64 } else { width_for(size) }
         let offset = uint(d, at, width)?

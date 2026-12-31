@@ -168,6 +168,14 @@ priv fn log2(v: u64) -> u64 {
 /// The bytes of `d` before its first NUL, or all of them.
 priv fn until_nul(d: [u8]) -> [u8] from { d } { d[0..std.bytes.find_byte(d, 0, d.len(), 0)] }
 
+/// The bytes at `at` before the next NUL, which must be there.
+priv fn name_at(d: [u8], at: u64) -> [u8] from { d } fails { Error } {
+    if at > d.len() { fail Error.Truncated }
+    let name = until_nul(d[at..])
+    if name.len() == d.len() - at { fail Error.Truncated }
+    name
+}
+
 /// Rounds up to a multiple of 8.
 priv fn pad8(n: u64) -> u64 { (n + 7) / 8 * 8 }
 

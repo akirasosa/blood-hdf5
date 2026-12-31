@@ -246,8 +246,9 @@ priv fn extensible_array(d: [u8], array: u64, mut c: Collector) fails { Error } 
 priv fn new_tree(d: [u8], tree: u64, filtered: bool, mut c: Collector) fails { Error } {
     let rank = c.chunk.len()
     let found = records(d, tree, if filtered { 11u64 } else { 10u64 }, .None)?
-    let place = if filtered { found.size.wrapping_sub(8 * rank) } else { 8u64 }
-    if found.size != place + 8 * rank || (filtered && (place <= 12 || place > 20)) { fail Error.Corrupt { at: tree } }
+    if found.size <= 8 * rank { fail Error.Corrupt { at: tree } }
+    let place = found.size - 8 * rank
+    if if filtered { place <= 12 || place > 20 } else { place != 8 } { fail Error.Corrupt { at: tree } }
     for at in found.at {
         for i in 0..rank { c.scaled[i] = uint(d, at + place + 8 * i, 8)? }
         let (size, skipped) = if filtered { (uint(d, at + 8, place - 12)?, uint(d, at + place - 4, 4)?) } else { (c.raw, 0u64) }

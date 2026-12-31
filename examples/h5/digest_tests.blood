@@ -45,12 +45,17 @@ fn is_left_out(line: str) -> bool {
     false
 }
 
+test "control characters in names are shown, not printed" {
+    assert plain("a\x1b[2J é\u{9b}\n\x7f~") == "a\\x1b[2J é\\x9b\\x0a\\x7f~"
+}
+
 test "crafted files end in errors, not crashes or endless loops" {
     provide { std.sys.Host } {
         let folder = "hdf5/fixtures/hostile"
         for name in [
             "nested_types", "empty_array_type", "wide_exponent", "sign_outside", "heap_in_itself",
             "many_mappings", "mapping_overflow", "block_overflow", "link_to_itself",
+            "enum_name", "mapping_name", "empty_source", "short_record",
         ] {
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             try { digest(std.sys.Fs.read("$folder/$name.h5")?, folder, mut out)? } catch { _ => () }

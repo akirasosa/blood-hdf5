@@ -16,7 +16,8 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         find_spots(a[0], a[1], if a.len() == 3 { a[2].clone() } else { "" }, 0)?
         0
     } catch {
-        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("spots: $path: $kind"); 1 }
+        // The path can come from a link, so it isn't safe to print.
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("spots: ${a[0]}, or a file that it leads to: $kind"); 1 }
         e => { std.sys.Stdio.eprintln("spots: ${a[0]}: $e"); 1 }
     }
 }

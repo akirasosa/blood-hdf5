@@ -132,7 +132,7 @@ priv fn links_at(d: [u8], group: u64) -> Vec<Link> fails { Error } {
         if m.kind == SYMBOL_TABLE {
             symbols(d, m.at, .None, mut used, mut out)?
         } else if m.kind == LINK {
-            let _ = read_link(d, m.at, .None, mut out)?
+            read_link(d, m.at, m.size, .None, mut out)?
         } else if m.kind == LINK_INFO {
             dense_links(d, m.at, .None, mut used, mut out)?
         }
@@ -149,7 +149,7 @@ priv fn find_link(d: [u8], group: u64, name: str) -> Target fails { Error } {
         if m.kind == SYMBOL_TABLE {
             symbols(d, m.at, want, mut used, mut out)?
         } else if m.kind == LINK {
-            let _ = read_link(d, m.at, want, mut out)?
+            read_link(d, m.at, m.size, want, mut out)?
         } else if m.kind == LINK_INFO {
             dense_links(d, m.at, want, mut used, mut out)?
         }
@@ -161,29 +161,27 @@ priv fn find_link(d: [u8], group: u64, name: str) -> Target fails { Error } {
 /// Names are UTF-8 or ASCII. Anything else is shown with replacement characters.
 priv fn name_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
 
-/// Reads the link message at `start` into `out`, unless `want` is another name. Returns how many bytes
-/// it read.
-priv fn read_link(d: [u8], start: u64, want: Option<[u8]>, mut out: Vec<Link>) -> u64 fails { Error } {
-    if uint(d, start, 1)? != 1 { fail Error.Corrupt { at: start } }
-    let flags = uint(d, start + 1, 1)?
+/// Reads the link message at `start` into `out`, unless `want` is another name. The names
+/// in it must fit in its `size` bytes.
+priv fn read_link(d: [u8], start: u64, size: u64, want: Option<[u8]>, mut out: Vec<Link>) fails { Error } {
+    let m = d[0..start + size]
+    if uint(m, start, 1)? != 1 { fail Error.Corrupt { at: start } }
+    let flags = uint(m, start + 1, 1)?
     let at = start + 2
     let kind: u64 = 0
-    if flags & 8 != 0 { kind = uint(d, at, 1)?; at += 1 }
+    if flags & 8 != 0 { kind = uint(m, at, 1)?; at += 1 }
     if flags & 4 != 0 { at += 8 }
     if flags & 16 != 0 { at += 1 }
     let width = 1u64 << (flags & 3)
-    let len = uint(d, at, width)?
+    let len = uint(m, at, width)?
     at += width
-    let name = span(d, at, len)?
+    let name = span(m, at, len)?
     at += len
-    if want is .Some(w) && w != name { return at - start }
+    if want is .Some(w) && w != name { return }
     let target: Target = if kind == 0 {
-        let to = address(d, at)?
-        at += 8
-        .Object { at: to }
+        .Object { at: address(d, at)? }
     } else {
-        let body = span(d, at + 2, uint(d, at, 2)?)?
-        at += 2 + body.len()
+        let body = span(m, at + 2, uint(m, at, 2)?)?
         if kind == 1 {
             .Soft { path: name_of(until_nul(body)) }
         } else if kind == 64 {
@@ -196,7 +194,6 @@ priv fn read_link(d: [u8], start: u64, want: Option<[u8]>, mut out: Vec<Link>) -
         }
     }
     out.push(Link { name: name_of(name), target })
-    at - start
 }
 
 /// Reads an old-style group: a B-tree of symbol nodes, with names in a local heap.
@@ -270,6 +267,7 @@ priv fn dense_links(d: [u8], message: u64, want: Option<[u8]>, mut used: u64, mu
         // Different links are in different places.
         let _ = span(d, place, size)?
         used += size
-        if used > d.len() || read_link(d, place, want, mut out)? > size { fail Error.Corrupt { at: heap } }
+        if used > d.len() { fail Error.Corrupt { at: heap } }
+        read_link(d, place, size, want, mut out)?
     }
 }

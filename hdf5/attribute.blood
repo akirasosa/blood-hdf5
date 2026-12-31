@@ -11,7 +11,7 @@ pub fn File.attributes(f: File, path: str) -> Vec<Attribute> fails { Error } {
     let room = f.max_bytes
     for at in attribute_places(f.bytes, locate(f, path)?)? {
         let a = f.with_max_bytes(room).attribute_at(at, mut types)?
-        let used = a.name.len() + a.value.bytes.len() + 128 * parts(a.value.datatype)
+        let used = a.name.len() + a.value.bytes.len() + weight(a.value.datatype)
         for v in a.value.heap { used += v.len() }
         if used > room { fail Error.TooLarge }
         room -= used
@@ -92,14 +92,17 @@ priv fn attribute_name(d: [u8], at: u64) -> [u8] from { d } fails { Error } {
     until_nul(span(d, h.at, h.name)?)
 }
 
-/// Counts a type and the types inside it, to estimate the memory it takes.
-priv fn parts(t: Datatype) -> u64 {
+/// Estimates the memory that a type takes.
+priv fn weight(t: Datatype) -> u64 {
+    let n: u64 = 128
     match t {
-        .Compound { fields, .. } => { let n: u64 = 1; for f in fields { n += parts(f.datatype) }; n }
-        .Enum { members, .. } => 1 + members.len(),
-        .Array { of, .. } | .Sequence { of } => 1 + parts(of.view()),
-        _ => 1,
+        .Compound { fields, .. } => { for f in fields { n += f.name.len() + weight(f.datatype) } }
+        .Enum { members, .. } => { for m in members { n += 128 + m.name.len() } }
+        .Array { of, .. } | .Sequence { of } => { n += weight(of.view()) }
+        .Opaque { tag, .. } => { n += tag.len() }
+        _ => (),
     }
+    n
 }
 
 /// Reads an attribute. `types` keeps the committed types that were read, by address.
@@ -110,10 +113,11 @@ priv fn File.attribute_at(f: File, start: u64, mut types: std.BTreeMap<u64, Data
     // The first version padded each part to a multiple of 8 bytes.
     let old = h.version == 1
     let at = h.at + (if old { pad8(h.name) } else { h.name })
-    let datatype = if h.flags & 1 == 0 { read_datatype(d, at)? } else {
+    let datatype = if h.flags & 1 == 0 { let _ = span(d, at, h.datatype)?; read_datatype(d[0..at + h.datatype], at)? } else {
         let holder = shared_header(d, at)?
         if types.get_cloned(holder) is .Some(t) { t } else {
-            let t = read_datatype(d, shared(d, DATATYPE, at)?.at)?
+            let m = shared(d, DATATYPE, at)?
+            let t = read_datatype(within(d, m), m.at)?
             types.insert(holder, t.clone())
             t
         }

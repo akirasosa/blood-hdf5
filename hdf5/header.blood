@@ -5,6 +5,9 @@ namespace hdf5
 @derive(Copy)
 priv struct Message { kind: u64, at: u64, size: u64 }
 
+/// The file up to the end of the message, so that nothing in it can claim to be longer.
+priv fn within(d: [u8], m: Message) -> [u8] from { d } { d[0..m.at + m.size] }
+
 priv const DATASPACE: u64 = 0x01
 priv const LINK_INFO: u64 = 0x02
 priv const DATATYPE: u64 = 0x03

@@ -351,8 +351,7 @@ priv fn Gatherer.gather(mut g: Gatherer, t: Datatype, mut bytes: [u8], first: u6
         }
         .Compound { fields, .. } => {
             for k in 0..fields.len() {
-                let (of, offset) = (fields[k].datatype.clone(), fields[k].offset)
-                g.gather(of, mut bytes, first + offset, n, step)?
+                if fields[k].datatype.is_variable() { g.gather(fields[k].datatype, mut bytes, first + fields[k].offset, n, step)? }
             }
         }
         _ => (),

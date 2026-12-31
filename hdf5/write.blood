@@ -73,8 +73,11 @@ pub fn Writer.group(mut w: Writer, path: str) fails { Error } { let _ = w.enter(
 /// References only make sense in the file they come from, so types that hold one fail with `Mismatch`.
 pub fn Writer.write_array(mut w: Writer, path: str, a: Array, storage: Storage) fails { Error } {
     w.check_new(path)?
-    let bytes = w.store_variable(a)?
-    w.add_dataset(path, a.datatype, a.dims, a.null, bytes, storage)?
+    let before = w.out.len()
+    try {
+        let bytes = w.store_variable(a)?
+        w.add_dataset(path, a.datatype, a.dims, a.null, bytes, storage)?
+    } catch { e => { w.out.truncate(before); fail e } }
 }
 
 /// Writes numbers as a dataset with the shape `dims`, which is `[]` for a single value.
@@ -105,8 +108,11 @@ pub fn Writer.attribute_text(mut w: Writer, path: str, name: str, text: str) fai
 
 /// Attaches values of any type to the object at `path`, with the limits of [[Writer.write_array]].
 pub fn Writer.attribute_array(mut w: Writer, path: str, name: str, a: Array) fails { Error } {
-    let bytes = w.store_variable(a)?
-    w.add_attribute(path, name, a.datatype, a.dims, a.null, bytes)?
+    let before = w.out.len()
+    try {
+        let bytes = w.store_variable(a)?
+        w.add_attribute(path, name, a.datatype, a.dims, a.null, bytes)?
+    } catch { e => { w.out.truncate(before); fail e } }
 }
 
 /// Gives the object at `to` a second name.
@@ -291,7 +297,7 @@ priv fn Writer.add_dataset(mut w: Writer, path: str, datatype: Datatype, dims: [
         // The 256 bytes are for the chunk's entry in the index.
         let whole = plus(times(product(chunk)?, size)?, 256)?
         for i in 0..dims.len() { whole = times(whole, div_up(dims[i], chunk[i]))? }
-        if whole > plus(times(bytes.len(), 2)?, 1u64 << 32)? { fail Error.TooLarge }
+        if whole > plus(times(bytes.len(), 2)?, 1u64 << 28)? { fail Error.TooLarge }
         if storage.gzip is .Some(level) && level > 9 { fail Error.Invalid }
         if filtered {
             put_filters(mut part, storage, size)

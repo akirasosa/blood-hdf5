@@ -37,7 +37,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             }
             let (copy, skipped) = repack(a[1], level)?
             std.sys.Fs.write(a[2], copy)?
-            for line in skipped { std.sys.Stdio.eprintln("h5: left out $line") }
+            for line in skipped { std.sys.Stdio.eprintln("h5: left out ${plain(line)}") }
             if !skipped.is_empty() { return 1 }
         } else if command == "digest" && a.len() == 2 {
             digest(std.sys.Fs.read(a[1])?, folder(a[1]), mut out)?
@@ -47,7 +47,7 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         0
     } catch {
-        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("h5: $path: $kind"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("h5: ${plain(path)}: $kind"); 1 }
         hdf5.Error.External => { std.sys.Stdio.eprintln("h5: that path leads into another file; `h5 list` shows which"); 1 }
         e => { std.sys.Stdio.eprintln("h5: ${a[1]}: $e"); 1 }
     }
@@ -56,6 +56,21 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 
 fn folder(path: str) -> str { std.path.parent(path) ?? "." }
+
+/// Shows control characters as `\x1b`, since a terminal would act on them.
+fn plain(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) {
+            let digits = "0123456789abcdef"
+            let (high, low) = ((c / 16).to_u64(), (c % 16).to_u64())
+            out.push("\\x${digits[high..high + 1]}${digits[low..low + 1]}")
+        } else {
+            out.push_char(std.text.Char(c))
+        }
+    }
+    out
+}
 
 fn target_text(t: hdf5.Target) -> str {
     match t {
@@ -70,10 +85,10 @@ fn list(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fai
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     if path.is_empty() {
-        for p in f.paths()? { out.push_str("$p\t${kind_text(f, p)?}\n") }
+        for p in f.paths()? { out.push_str("${plain(p)}\t${plain(kind_text(f, p)?)}\n") }
         return
     }
-    for l in f.links(path)? { out.push_str("${l.name}${target_text(l.target)}\n") }
+    for l in f.links(path)? { out.push_str("${plain(l.name)}${plain(target_text(l.target))}\n") }
 }
 
 fn kind_text(f: hdf5.File, path: str) -> str fails { hdf5.Error } {
@@ -108,8 +123,8 @@ fn type_text(t: hdf5.Datatype) -> str {
 fn show(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
-    out.push_str("$path\t${kind_text(f, path)?}\n")
-    for a in f.attributes(path)? { out.push_str("  @${a.name} = ${sample(a.value)}\n") }
+    out.push_str("${plain(path)}\t${plain(kind_text(f, path)?)}\n")
+    for a in f.attributes(path)? { out.push_str("  @${plain(a.name)} = ${plain(sample(a.value))}\n") }
     if f.kind(path)? != .Dataset { return }
     let ds = f.dataset(path)?
     if ds.layout is .Chunked { chunk } { out.push_str("  chunks of $chunk, ${ds.stored_chunks().len()} stored\n") }
@@ -117,7 +132,7 @@ fn show(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fai
     // One row is enough for a look.
     let dims = f.virtual_dims(ds, folder(name))?
     let count = [if i + 1 == dims.len() { std.num.min(dims[i], 10) } else { std.num.min(dims[i], 1) } for i in 0..dims.len()]
-    out.push_str("  ${sample(f.read_virtual_slice(ds, folder(name), Vec.filled(dims.len(), 0u64), count)?)}\n")
+    out.push_str("  ${plain(sample(f.read_virtual_slice(ds, folder(name), Vec.filled(dims.len(), 0u64), count)?))}\n")
 }
 
 fn sample(a: hdf5.Array) -> str {
@@ -215,7 +230,7 @@ fn copy_dataset(f: hdf5.File, name: str, path: str, level: Option<u8>, mut w: hd
 }
 
 /// Prints one line for each value that this package can read, for comparing it with other readers.
-/// Values of more than 256 MiB are left out.
+/// Values of more than 256 MiB are left out, and names are printed as they are, without [[plain]].
 fn digest(bytes: [u8], dir: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { hdf5.Error } {
     let f = hdf5.File.parse(bytes)?.with_max_bytes(1 << 28)
     let paths: Vec<str> = ["/"]

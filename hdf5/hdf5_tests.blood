@@ -97,7 +97,18 @@ test "what can't be written is refused, and leaves the file as it was" {
     assert nul == .Err(Error.Invalid)
     let lost = try w.attribute_text("/z", "a", "b")
     assert lost == .Err(Error.NotFound)
+    // The values that came before the one that failed aren't stored either.
+    let long: Vec<u8> = Vec.filled(1 << 20, 'a')
+    let text = Array.from_texts([1], [std.bytes.to_str(long)?])?
+    let empty = try w.write_array("/z", text, Storage { chunk: [0] })
+    assert empty == .Err(Error.Invalid)
+    let missing = try w.attribute_array("/z", "a", text)
+    assert missing == .Err(Error.NotFound)
+    // One value in a chunk of 1 GiB.
+    let wide = try w.write_with<u8>("/z", [1], [1], Storage { chunk: [1 << 30], max_dims: [1 << 30] })
+    assert wide == .Err(Error.TooLarge)
     let bytes = w.finish()?
+    assert bytes.len() < 1 << 16
     assert File.parse(bytes)?.paths()? == ["/g", "/x"]
 }
 
