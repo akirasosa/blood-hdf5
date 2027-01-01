@@ -91,6 +91,9 @@ test "what can't be written is refused, and leaves the file as it was" {
     assert twice == .Err(.Exists)
     let shape = try w.write<u8>("/z", [3], [1, 2])
     assert shape == .Err(.Invalid)
+    // As many values as 64 bits can't count.
+    let many = try w.write<u8>("/z", [1 << 32, 1 << 32], [])
+    assert many == .Err(.TooLarge)
     let chunk = try w.write_with<u8>("/z", [2], [1, 2], Storage { chunk: [0] })
     assert chunk == .Err(.Invalid)
     let nul = try w.write_texts("/z", [1], ["a\0b"])

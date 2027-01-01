@@ -246,7 +246,7 @@ pub fn Array.value<T: Element + std.Storable + std.Copy>(a: Array) -> T fails { 
 /// aren't UTF-8. [[Array.text_bytes]] reads text in other encodings.
 pub fn Array.texts(a: Array) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
-    for b in a.text_bytes()? { out.push(std.bytes.to_str(b) catch { _ => fail .Mismatch }) }
+    for b in a.text_bytes()? { out.push(std.bytes.to_str(b) catch { std.Malformed => fail .Mismatch }) }
     out
 }
 

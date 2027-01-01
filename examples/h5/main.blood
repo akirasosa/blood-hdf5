@@ -260,8 +260,8 @@ priv fn digest(bytes: [u8], dir: str, mut out: std.bytes.Bytes) needs { std.sys.
     for p in f.paths()? { paths.push(p.clone()) }
     for p in paths {
         try {
-            if f.kind(p)? == .Group { for l in f.links(p)? { out.push_str("link\t$p\t${l.name}${target_text(l.target)}\n") } }
-        } catch { e => { out.push_str("error\t$p\t$e\n") } }
+            for l in f.links(p)? { out.push_str("link\t$p\t${l.name}${target_text(l.target)}\n") }
+        } catch { hdf5.Error.NotFound => (), e => { out.push_str("error\t$p\t$e\n") } }
         try {
             for a in f.attribute_names(p)? {
                 try { out.push_str("attribute\t$p\t$a\t${describe(f.attribute(p, a)?)?}\n") } catch { e => { out.push_str("error\t$p@$a\t$e\n") } }
