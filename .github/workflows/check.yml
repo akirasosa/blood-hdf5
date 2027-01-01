@@ -29,7 +29,7 @@ jobs:
         run: |
           # Checksums would stop most damage early. See tools/fuzz.py.
           sed -i 's/if uint(d, at + size, 4)? != lookup3(body).to_u64()/if uint(d, at + size, 4)? == 1 \&\& lookup3(body) == 2/' hdf5/checksum.blood
-          sed -i 's/1u64 << 34/1u64 << 26/' hdf5/hdf5.blood
+          sed -i 's/1 << 34/1 << 26/' hdf5/hdf5.blood
           for f in hdf5/checksum.blood hdf5/hdf5.blood; do
             if git diff --quiet "$f"; then echo "$f didn't change"; exit 1; fi
           done

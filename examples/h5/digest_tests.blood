@@ -20,18 +20,18 @@ test "a copy of a file has everything but what is reported as left out" {
 }
 
 /// What `h5 digest` prints, line by line.
-fn lines_of(file: [u8], folder: str) -> Vec<str> needs { std.sys.Fs } fails { hdf5.Error, std.Malformed } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+priv fn lines_of(file: [u8], folder: str) -> Vec<str> needs { std.sys.Fs } fails { hdf5.Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
     digest(file, folder, mut out)?
-    std.bytes.Bytes.into_str(move out)?.split("\n")
+    out.into_str()?.split("\n")
 }
 
-fn h5py_lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn h5py_lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.bytes.to_str(std.sys.Fs.read("hdf5/fixtures/$name.txt")?)?.split("\n")
 }
 
 /// Compares lines in any order. A failure shows the first line that differs.
-fn assert_same(move got: Vec<str>, move want: Vec<str>) {
+priv fn assert_same(move got: Vec<str>, move want: Vec<str>) {
     let (a, b) = (got, want)
     a.sort()
     b.sort()
@@ -39,7 +39,7 @@ fn assert_same(move got: Vec<str>, move want: Vec<str>) {
     assert a.len() == b.len()
 }
 
-fn is_left_out(line: str) -> bool {
+priv fn is_left_out(line: str) -> bool {
     for start in ["link\t/\tnamed", "attribute\t/named"] { if line.starts_with(start) { return true } }
     for part in ["/types\treference", "/types\tregion", "/types/reference", "/types/region"] { if line.contains(part) { return true } }
     false
@@ -52,16 +52,21 @@ test "control characters in names are shown, not printed" {
 test "crafted files end in errors, not crashes or endless loops" {
     provide { std.sys.Host } {
         let folder = "hdf5/fixtures/hostile"
-        for name in [
-            "nested_types", "empty_array_type", "wide_exponent", "sign_outside", "heap_in_itself",
-            "many_mappings", "mapping_overflow", "block_overflow", "link_to_itself",
-            "enum_name", "mapping_name", "empty_source", "short_record",
+        for (name, want) in [
+            ("nested_types", "Error.Corrupt"), ("empty_array_type", "Error.Corrupt"), ("short_record", "Error.Corrupt"),
+            ("heap_in_itself", "Error.Corrupt"), ("mapping_overflow", "Error.Corrupt"), ("block_overflow", "Error.TooLarge"),
+            ("many_mappings", "Error.TooLarge"), ("enum_name", "Error.Truncated"), ("mapping_name", "Error.Truncated"),
+            ("link_to_itself", "Error.External"), ("empty_source", "Error.Unsupported"),
+            // These two can be read, but aren't images.
+            ("sign_outside", "Error.Invalid"), ("wide_exponent", "Error.Invalid"),
         ] {
-            let out: std.bytes.Bytes = std.bytes.Bytes.new()
-            try { digest(std.sys.Fs.read("$folder/$name.h5")?, folder, mut out)? } catch { _ => () }
-            try { let _ = repack("$folder/$name.h5", .None)? } catch { _ => () }
-            try { show("$folder/$name.h5", "/x", mut out)? } catch { _ => () }
-            try { image("$folder/$name.h5", "/x", 0, "/dev/null", 0)? } catch { _ => () }
+            let path = "$folder/$name.h5"
+            let out = std.bytes.Bytes.new()
+            try { digest(std.sys.Fs.read(path)?, folder, mut out)? } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
+            try { for line in repack(path, .None)?.1 { out.push_str("$line\n") } } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
+            try { show(path, "/x", mut out)? } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
+            try { image(path, "/x", 0, "/dev/null", 0)? } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
+            assert out.to_str()?.contains(want)
         }
     }
 }

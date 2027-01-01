@@ -70,7 +70,7 @@ pub struct File {
 
 priv const SIGNATURE: [u8; 8] = b"\x89HDF\r\n\x1a\n"
 
-priv const DEFAULT_MAX_BYTES: u64 = 1u64 << 34
+priv const DEFAULT_MAX_BYTES: u64 = 1 << 34
 
 /// The address that means "nowhere".
 priv const UNDEFINED: u64 = std.u64.MAX
@@ -80,16 +80,16 @@ pub fn File.parse(bytes: [u8]) -> File from { bytes } fails { Error } {
     // The signature may follow a block of the user's own data, whose size is a power of two.
     let at: u64 = 0
     while !starts_with(bytes, at, SIGNATURE) {
-        at = if at == 0 { 512u64 } else { at * 2 }
-        if at >= bytes.len() { fail Error.NotHdf5 }
+        at = if at == 0 { 512 } else { at * 2 }
+        if at >= bytes.len() { fail .NotHdf5 }
     }
     let d = bytes[at..]
     let version = uint(d, 8, 1)?
-    if version > 3 { fail Error.Unsupported { feature: .SuperblockVersion } }
+    if version > 3 { fail .Unsupported(.SuperblockVersion) }
     let sizes: u64 = if version >= 2 { 9 } else { 13 }
-    if uint(d, sizes, 1)? != 8 || uint(d, sizes + 1, 1)? != 8 { fail Error.Unsupported { feature: .OffsetSize } }
+    if uint(d, sizes, 1)? != 8 || uint(d, sizes + 1, 1)? != 8 { fail .Unsupported(.OffsetSize) }
     if version >= 2 { verify(d, 0, b"\x89HDF", 44)? }
-    let root = address(d, match version { 0 => 64u64, 1 => 68, _ => 36 })?
+    let root = address(d, match version { 0 => 64, 1 => 68, _ => 36 })?
     File { bytes: d, root, max_bytes: DEFAULT_MAX_BYTES }
 }
 
@@ -103,26 +103,26 @@ priv fn starts_with(d: [u8], at: u64, sig: [u8]) -> bool {
 }
 
 priv fn expect(d: [u8], at: u64, sig: [u8]) fails { Error } {
-    if !starts_with(d, at, sig) { fail Error.Corrupt { at } }
+    if !starts_with(d, at, sig) { fail .Corrupt(at) }
 }
 
 priv fn span(d: [u8], at: u64, size: u64) -> [u8] from { d } fails { Error } {
-    if at > d.len() || size > d.len() - at { fail Error.Truncated }
+    if at > d.len() || size > d.len() - at { fail .Truncated }
     d[at..at + size]
 }
 
 /// Reads an `n`-byte little-endian integer (`n <= 8`).
 priv fn uint(d: [u8], at: u64, n: u64) -> u64 fails { Error } {
-    if at > d.len() || n > d.len() - at { fail Error.Truncated }
+    if at > d.len() || n > d.len() - at { fail .Truncated }
     let v: u64 = 0
-    for i in 0..n { v = v | (d[at + i].to_u64() << (8 * i)) }
+    for i in 0..n { v |= d[at + i].to_u64() << (8 * i) }
     v
 }
 
 /// Reads an address, which must be inside the file. Adding a small number to it can't overflow.
 priv fn address(d: [u8], at: u64) -> u64 fails { Error } {
     let v = uint(d, at, 8)?
-    if v >= d.len() { fail Error.Truncated }
+    if v >= d.len() { fail .Truncated }
     v
 }
 
@@ -133,46 +133,37 @@ priv fn maybe_address(d: [u8], at: u64) -> Option<u64> fails { Error } {
 }
 
 priv fn plus(a: u64, b: u64) -> u64 fails { Error } {
-    if b > std.u64.MAX - a { fail Error.TooLarge }
-    a + b
+    a.checked_add(b) catch { std.Overflow => fail .TooLarge }
 }
 
 priv fn times(a: u64, b: u64) -> u64 fails { Error } {
-    if a != 0 && b > std.u64.MAX / a { fail Error.TooLarge }
-    a * b
+    a.checked_mul(b) catch { std.Overflow => fail .TooLarge }
 }
 
 priv fn product(xs: [u64]) -> u64 fails { Error } {
     // A zero anywhere makes the product zero, however large the rest is.
-    for x in xs { if x == 0 { return 0 } }
+    if xs.any({ x => x == 0 }) { return 0 }
     let n: u64 = 1
     for x in xs { n = times(n, x)? }
     n
 }
 
-priv fn div_up(a: u64, b: u64) -> u64 { a / b + (if a % b == 0 { 0u64 } else { 1u64 }) }
+priv fn div_up(a: u64, b: u64) -> u64 { a / b + (if a % b == 0 { 0 } else { 1 }) }
 
 /// The bytes needed to store numbers up to `max`.
-priv fn width_for(max: u64) -> u64 {
-    let n: u64 = 1
-    while n < 8 && max >> (8 * n) != 0 { n += 1 }
-    n
-}
+priv fn width_for(max: u64) -> u64 { log2(max) / 8 + 1 }
 
-priv fn log2(v: u64) -> u64 {
-    let n: u64 = 0
-    while n < 63 && v >> (n + 1) != 0 { n += 1 }
-    n
-}
+/// The place of the highest bit that is set, or 0 for 0.
+priv fn log2(v: u64) -> u64 { 63 - std.num.max(v, 1).leading_zeros() }
 
 /// The bytes of `d` before its first NUL, or all of them.
 priv fn until_nul(d: [u8]) -> [u8] from { d } { d[0..std.bytes.find_byte(d, 0, d.len(), 0)] }
 
 /// The bytes at `at` before the next NUL, which must be there.
 priv fn name_at(d: [u8], at: u64) -> [u8] from { d } fails { Error } {
-    if at > d.len() { fail Error.Truncated }
+    if at > d.len() { fail .Truncated }
     let name = until_nul(d[at..])
-    if name.len() == d.len() - at { fail Error.Truncated }
+    if name.len() == d.len() - at { fail .Truncated }
     name
 }
 
@@ -180,4 +171,4 @@ priv fn name_at(d: [u8], at: u64) -> [u8] from { d } fails { Error } {
 priv fn pad8(n: u64) -> u64 { (n + 7) / 8 * 8 }
 
 /// Adds zeros until `out` has `size` bytes.
-priv fn pad_to(mut out: Vec<u8>, size: u64) { while out.len() < size { out.push(0) } }
+priv fn pad_to(mut out: Vec<u8>, size: u64) { if out.len() < size { out.resize_u8(size, 0) } }

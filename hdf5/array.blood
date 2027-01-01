@@ -29,32 +29,32 @@ priv fn build_array(move datatype: Datatype, move dims: Vec<u64>, null: bool, mo
 /// Makes an array of elements that are given as bytes. The datatype must have a fixed size, and
 /// [[Datatype.is_valid]].
 pub fn Array.new(datatype: Datatype, dims: [u64], bytes: [u8]) -> Array fails { Error } {
-    if !datatype.is_valid() || datatype.is_variable() || !fits(datatype, dims, false, bytes)? { fail Error.Invalid }
+    if !datatype.is_valid() || datatype.is_variable() || !fits(datatype, dims, false, bytes)? { fail .Invalid }
     build_array(datatype.clone(), dims.to_vec(), false, bytes.to_vec(), [])
 }
 
 /// Makes an array of numbers. The shape `[]` is for a single value.
 pub fn Array.from_values<T: Element + std.Storable>(dims: [u64], values: [T]) -> Array fails { Error } {
-    if product(dims)? != values.len() { fail Error.Invalid }
+    if product(dims)? != values.len() { fail .Invalid }
     let t = Element.datatype<T>()
-    let bytes: Vec<u8> = Vec.with_capacity<u8>(values.len() * t.size())
+    let bytes: Vec<u8> = Vec.with_capacity(values.len() * t.size())
     for i in 0..values.len() { Element.store<T>(mut bytes, values[i]) }
     build_array(t, dims.to_vec(), false, bytes, [])
 }
 
 /// Makes an array of texts of any length. A text can't hold the character NUL.
 pub fn Array.from_texts(dims: [u64], texts: [str]) -> Array fails { Error } {
-    if product(dims)? != texts.len() { fail Error.Invalid }
+    if product(dims)? != texts.len() { fail .Invalid }
     let (bytes, heap): (Vec<u8>, Vec<Vec<u8>>) = ([], [])
     for t in texts {
-        if t.contains("\0") { fail Error.Invalid }
-        if t.len() > 0xffff_ffff { fail Error.TooLarge }
+        if t.contains("\0") { fail .Invalid }
+        if t.len() > 0xffff_ffff { fail .TooLarge }
         bytes.push_u32_le(t.len().to_u32())
         bytes.push_u64_le(heap.len())
         bytes.push_u32_le(0)
         heap.push(std.bytes.of_str(t))
     }
-    build_array(.VarText { utf8: true }, dims.to_vec(), false, bytes, heap)
+    build_array(.VarText(true), dims.to_vec(), false, bytes, heap)
 }
 
 /// The number of elements.
@@ -189,7 +189,7 @@ impl Element for bool {
     fn from_float(_v: f64) -> Option<bool> { .None }
     fn is_native(_t: Datatype) -> bool { false }
     fn load(d: [u8], at: u64) -> bool { d[at] != 0 }
-    fn store(mut out: Vec<u8>, v: bool) { out.push(if v { 1u8 } else { 0u8 }) }
+    fn store(mut out: Vec<u8>, v: bool) { out.push(if v { 1 } else { 0 }) }
     fn datatype() -> Datatype { Datatype.boolean() }
 }
 
@@ -200,25 +200,28 @@ impl Element for bool {
 pub fn Array.values<T: Element + std.Storable>(a: Array) -> Vec<T> fails { Error } {
     if Element.is_native<T>(a.datatype) { return load_all<T>(a.bytes) }
     let n = a.len()
-    let out: Vec<T> = Vec.with_capacity<T>(n)
+    let out: Vec<T> = Vec.with_capacity(n)
     let size = a.datatype.size()
     let t = a.datatype.clone()
-    if t is .Enum { of, .. } { let base = of.view().to_owned(); t = base }
+    if t is .Enum { of, .. } {
+        let base = of.view().to_owned()
+        t = base
+    }
     match t {
         .Int { signed, big_endian, bits, .. } => {
             for i in 0..n {
                 let v = integer(a.bytes[i * size..(i + 1) * size], size, big_endian, bits, signed)
-                let .Some(x) = Element.from_int<T>(v, signed && v >> 63 == 1) else { fail Error.OutOfRange }
+                let .Some(x) = Element.from_int<T>(v, signed && v >> 63 == 1) else { fail .OutOfRange }
                 out.push(x)
             }
         }
         .Float { big_endian, format, .. } => {
             for i in 0..n {
-                let .Some(x) = Element.from_float<T>(real(word64(a.bytes[i * size..(i + 1) * size], size, big_endian), format)) else { fail Error.Mismatch }
+                let .Some(x) = Element.from_float<T>(real(word64(a.bytes[i * size..(i + 1) * size], size, big_endian), format)) else { fail .Mismatch }
                 out.push(x)
             }
         }
-        _ => fail Error.Mismatch,
+        _ => fail .Mismatch,
     }
     out
 }
@@ -227,14 +230,14 @@ pub fn Array.values<T: Element + std.Storable>(a: Array) -> Vec<T> fails { Error
 priv fn load_all<T: Element + std.Storable>(d: [u8]) -> Vec<T> {
     // As the width is known when compiling, this loop becomes vector instructions.
     let n = d.len() / Element.width<T>()
-    let out: Vec<T> = Vec.with_capacity<T>(n)
+    let out: Vec<T> = Vec.with_capacity(n)
     for i in 0..n { out.push(Element.load<T>(d, i * Element.width<T>())) }
     out
 }
 
 /// Converts a single element, like [[Array.values]]. Fails with `Mismatch` unless there is exactly one.
 pub fn Array.value<T: Element + std.Storable + std.Copy>(a: Array) -> T fails { Error } {
-    if a.len() != 1 { fail Error.Mismatch }
+    if a.len() != 1 { fail .Mismatch }
     let all = a.values<T>()?
     all[0].clone()
 }
@@ -243,13 +246,13 @@ pub fn Array.value<T: Element + std.Storable + std.Copy>(a: Array) -> T fails { 
 /// aren't UTF-8. [[Array.text_bytes]] reads text in other encodings.
 pub fn Array.texts(a: Array) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
-    for b in a.text_bytes()? { out.push(std.bytes.to_str(b) catch { _ => fail Error.Mismatch }) }
+    for b in a.text_bytes()? { out.push(std.bytes.to_str(b) catch { std.Malformed => fail .Mismatch }) }
     out
 }
 
 /// Reads a single text element, like [[Array.texts]].
 pub fn Array.text(a: Array) -> str fails { Error } {
-    if a.len() != 1 { fail Error.Mismatch }
+    if a.len() != 1 { fail .Mismatch }
     a.texts()?[0].clone()
 }
 
@@ -257,7 +260,7 @@ pub fn Array.text(a: Array) -> str fails { Error } {
 pub fn Array.text_bytes(a: Array) -> Vec<Vec<u8>> fails { Error } {
     let out: Vec<Vec<u8>> = []
     match a.datatype {
-        .VarText { .. } => { for i in 0..a.len() { out.push(until_nul(a.cell(i)).to_vec()) } }
+        .VarText => { for i in 0..a.len() { out.push(until_nul(a.cell(i)).to_vec()) } }
         .Text { size, padding, .. } => {
             for i in 0..a.len() {
                 let d = a.bytes[i * size..(i + 1) * size]
@@ -270,7 +273,7 @@ pub fn Array.text_bytes(a: Array) -> Vec<Vec<u8>> fails { Error } {
                 out.push(d[0..end].to_vec())
             }
         }
-        _ => fail Error.Mismatch,
+        _ => fail .Mismatch,
     }
     out
 }
@@ -285,7 +288,7 @@ priv fn Array.cell(a: Array, i: u64) -> [u8] from { a } {
 /// Splits lists of variable length into one array for each element. Each array takes some memory of
 /// its own, which adds up when there are millions of short lists.
 pub fn Array.sequences(a: Array) -> Vec<Array> fails { Error } {
-    let .Sequence { of } = a.datatype else { fail Error.Mismatch }
+    let .Sequence(of) = a.datatype else { fail .Mismatch }
     let of = of.view()
     let out: Vec<Array> = []
     for i in 0..a.len() {
@@ -300,17 +303,17 @@ pub fn Array.sequences(a: Array) -> Vec<Array> fails { Error } {
 
 /// Picks one field of a compound type.
 pub fn Array.field(a: Array, name: str) -> Array fails { Error } {
-    let .Compound { size, fields } = a.datatype else { fail Error.Mismatch }
+    let .Compound { size, fields } = a.datatype else { fail .Mismatch }
     for f in fields {
         if f.name != name { continue }
         let width = f.datatype.size()
-        let bytes: Vec<u8> = Vec.with_capacity<u8>(a.len() * width)
+        let bytes: Vec<u8> = Vec.with_capacity(a.len() * width)
         for i in 0..a.len() { bytes.push_bytes(a.bytes[i * size + f.offset..i * size + f.offset + width]) }
         let heap: Vec<Vec<u8>> = []
         copy_values(f.datatype, mut bytes, 0, a.len(), width, a.heap, mut heap)?
         return build_array(f.datatype.clone(), a.dims.clone(), a.null, bytes, heap)
     }
-    fail Error.NotFound
+    fail .NotFound
 }
 
 /// Moves values of variable length from the file's global heaps into an array's own.
@@ -320,22 +323,22 @@ priv struct Gatherer { d: [u8], cols: Collections, heap: Vec<Vec<u8>>, room: u64
 /// `step` apart.
 priv fn Gatherer.gather(mut g: Gatherer, t: Datatype, mut bytes: [u8], first: u64, n: u64, step: u64) fails { Error } {
     match t {
-        .VarText { .. } | .Sequence { .. } => {
-            let width: u64 = if t is .Sequence { of } { of.view().size() } else { 1 }
+        .VarText | .Sequence => {
+            let width: u64 = if t is .Sequence(of) { of.view().size() } else { 1 }
             for i in 0..n {
                 let at = first + i * step
                 let count = std.bytes.load_u32_le(bytes, at).to_u64()
                 let heap = std.bytes.load_u64_le(bytes, at + 4)
                 let slot = UNDEFINED
                 if count != 0 && heap != 0 && heap != UNDEFINED {
-                    if heap >= g.d.len() { fail Error.Truncated }
+                    if heap >= g.d.len() { fail .Truncated }
                     let (from, room) = find_value(mut g.cols, g.d, heap, std.bytes.load_u32_le(bytes, at + 12).to_u64())?
                     let used = times(count, width)?
-                    if used > room { fail Error.Corrupt { at: from } }
-                    if used > g.room { fail Error.TooLarge }
+                    if used > room { fail .Corrupt(from) }
+                    if used > g.room { fail .TooLarge }
                     g.room -= used
                     let value = span(g.d, from, used)?.to_vec()
-                    if t is .Sequence { of } && of.view().is_variable() {
+                    if t is .Sequence(of) && of.view().is_variable() {
                         let inner = of.view().to_owned()
                         g.gather(inner, mut value, 0, count, width)?
                     }
@@ -362,13 +365,13 @@ priv fn Gatherer.gather(mut g: Gatherer, t: Datatype, mut bytes: [u8], first: u6
 /// the elements to the copies.
 priv fn copy_values(t: Datatype, mut bytes: [u8], first: u64, n: u64, step: u64, from: [Vec<u8>], mut to: Vec<Vec<u8>>) fails { Error } {
     match t {
-        .VarText { .. } | .Sequence { .. } => {
+        .VarText | .Sequence => {
             for i in 0..n {
                 let at = first + i * step + 4
                 let slot = std.bytes.load_u64_le(bytes, at)
                 if slot >= from.len() { continue }
                 let value = from[slot].clone()
-                if t is .Sequence { of } && of.view().is_variable() {
+                if t is .Sequence(of) && of.view().is_variable() {
                     let width = of.view().size()
                     let count = value.len() / width
                     copy_values(of.view(), mut value, 0, count, width, from, mut to)?

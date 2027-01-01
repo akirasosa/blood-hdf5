@@ -1,7 +1,7 @@
 /// Tests of writing, slices, links and errors. `examples/h5/digest_tests.blood` has most tests of reading.
 namespace hdf5
 
-fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("hdf5/fixtures/$name")? }
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("hdf5/fixtures/$name")? }
 
 test "written values come back" {
     let w = Writer.new()
@@ -37,7 +37,7 @@ test "a chunked dataset comes back whole and in parts" {
         assert f.read(ds)?.values<u32>()? == values
         let part = f.read_slice(ds, [5, 33], [20, 90])?
         assert part.dims == [20, 90]
-        assert part.values<u32>()? == [values[(5 + i / 90) * columns + 33 + i % 90] for i in 0u64..1800]
+        assert part.values<u32>()? == [values[(5 + i / 90) * columns + 33 + i % 90] for i in 0..1800]
     }
 }
 
@@ -46,7 +46,7 @@ test "the unused part of a chunk holds the fill value, for when the dataset grow
     w.write_with<u8>("/x", [5], [1, 2, 3, 4, 5], Storage { chunk: [4], max_dims: [std.u64.MAX], fill: [9] })?
     let bytes = w.finish()?
     let found = false
-    for i in 0..bytes.len() - 3 { if bytes[i..i + 4] == [5u8, 9, 9, 9] { found = true } }
+    for i in 0..bytes.len() - 3 { if bytes[i..i + 4] == [5, 9, 9, 9] { found = true } }
     assert found
 }
 
@@ -73,40 +73,43 @@ test "links that go in circles are an error" {
     w.soft_link("/b", "/a")?
     let bytes = w.finish()?
     let found = try File.parse(bytes)?.dataset("/a")
-    assert found is .Err(Error.LinkLoop)
+    assert found is .Err(.LinkLoop)
 }
 
 test "what can't be written is refused, and leaves the file as it was" {
     let w = Writer.new()
     w.write<u8>("/x", [2], [1, 2])?
     let again = try w.write<u8>("/x", [1], [3])
-    assert again == .Err(Error.Exists)
+    assert again == .Err(.Exists)
     let below = try w.write<u8>("/x/y", [1], [3])
-    assert below == .Err(Error.Exists)
+    assert below == .Err(.Exists)
     w.group("/g")?
     let group = try w.write<u8>("/g", [1], [3])
-    assert group == .Err(Error.Exists)
+    assert group == .Err(.Exists)
     w.attribute<u8>("/g", "a", [], [1])?
     let twice = try w.attribute<u8>("/g", "a", [], [2])
-    assert twice == .Err(Error.Exists)
+    assert twice == .Err(.Exists)
     let shape = try w.write<u8>("/z", [3], [1, 2])
-    assert shape == .Err(Error.Invalid)
+    assert shape == .Err(.Invalid)
+    // As many values as 64 bits can't count.
+    let many = try w.write<u8>("/z", [1 << 32, 1 << 32], [])
+    assert many == .Err(.TooLarge)
     let chunk = try w.write_with<u8>("/z", [2], [1, 2], Storage { chunk: [0] })
-    assert chunk == .Err(Error.Invalid)
+    assert chunk == .Err(.Invalid)
     let nul = try w.write_texts("/z", [1], ["a\0b"])
-    assert nul == .Err(Error.Invalid)
+    assert nul == .Err(.Invalid)
     let lost = try w.attribute_text("/z", "a", "b")
-    assert lost == .Err(Error.NotFound)
+    assert lost == .Err(.NotFound)
     // The values that came before the one that failed aren't stored either.
     let long: Vec<u8> = Vec.filled(1 << 20, 'a')
     let text = Array.from_texts([1], [std.bytes.to_str(long)?])?
     let empty = try w.write_array("/z", text, Storage { chunk: [0] })
-    assert empty == .Err(Error.Invalid)
+    assert empty == .Err(.Invalid)
     let missing = try w.attribute_array("/z", "a", text)
-    assert missing == .Err(Error.NotFound)
+    assert missing == .Err(.NotFound)
     // One value in a chunk of 1 GiB.
     let wide = try w.write_with<u8>("/z", [1], [1], Storage { chunk: [1 << 30], max_dims: [1 << 30] })
-    assert wide == .Err(Error.TooLarge)
+    assert wide == .Err(.TooLarge)
     let bytes = w.finish()?
     assert bytes.len() < 1 << 16
     assert File.parse(bytes)?.paths()? == ["/g", "/x"]
@@ -117,13 +120,13 @@ test "numbers convert only where nothing is lost" {
     assert a.values<i64>()? == [1, -1, 300]
     assert a.values<f64>()? == [1.0, -1.0, 300.0]
     let small = try a.values<i8>()
-    assert small == .Err(Error.OutOfRange)
+    assert small == .Err(.OutOfRange)
     let unsigned = try a.values<u32>()
-    assert unsigned == .Err(Error.OutOfRange)
+    assert unsigned == .Err(.OutOfRange)
     let whole = try Array.from_values<f32>([1], [1.5])?.values<i32>()
-    assert whole == .Err(Error.Mismatch)
+    assert whole == .Err(.Mismatch)
     let words = try a.texts()
-    assert words == .Err(Error.Mismatch)
+    assert words == .Err(.Mismatch)
 }
 
 test "damage and limits give errors" {
@@ -132,16 +135,16 @@ test "damage and limits give errors" {
         let f = File.parse(bytes)?
         let ds = f.dataset("/storage/contiguous")?
         let large = try f.with_max_bytes(100).read(ds)
-        assert large is .Err(Error.TooLarge)
+        assert large is .Err(.TooLarge)
         let outside = try f.read_slice(ds, [30, 0], [8, 1])
-        assert outside is .Err(Error.Invalid)
+        assert outside is .Err(.Invalid)
         let cut = try File.parse(bytes[0..40])
         assert cut is .Err(_)
         let other = try File.parse(b"not HDF5")
-        assert other is .Err(Error.NotHdf5)
+        assert other is .Err(.NotHdf5)
         // The newer structures have checksums, here that of the superblock.
         bytes[20] = bytes[20] ^ 1
         let changed = try File.parse(bytes)
-        assert changed is .Err(Error.Corrupt { .. })
+        assert changed is .Err(.Corrupt { .. })
     }
 }

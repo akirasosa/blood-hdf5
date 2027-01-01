@@ -11,17 +11,17 @@ priv fn lookup3(d: [u8]) -> u32 {
         a += word(d, at)
         b += word(d, at + 4)
         c += word(d, at + 8)
-        a = (a - c) ^ rotate(c, 4)
+        a = (a - c) ^ c.rotate_left(4)
         c += b
-        b = (b - a) ^ rotate(a, 6)
+        b = (b - a) ^ a.rotate_left(6)
         a += c
-        c = (c - b) ^ rotate(b, 8)
+        c = (c - b) ^ b.rotate_left(8)
         b += a
-        a = (a - c) ^ rotate(c, 16)
+        a = (a - c) ^ c.rotate_left(16)
         c += b
-        b = (b - a) ^ rotate(a, 19)
+        b = (b - a) ^ a.rotate_left(19)
         a += c
-        c = (c - b) ^ rotate(b, 4)
+        c = (c - b) ^ b.rotate_left(4)
         b += a
         at += 12
     }
@@ -29,27 +29,25 @@ priv fn lookup3(d: [u8]) -> u32 {
     a += word(d, at)
     b += word(d, at + 4)
     c += word(d, at + 8)
-    c = (c ^ b) - rotate(b, 14)
-    a = (a ^ c) - rotate(c, 11)
-    b = (b ^ a) - rotate(a, 25)
-    c = (c ^ b) - rotate(b, 16)
-    a = (a ^ c) - rotate(c, 4)
-    b = (b ^ a) - rotate(a, 14)
-    (c ^ b) - rotate(b, 24)
+    c = (c ^ b) - b.rotate_left(14)
+    a = (a ^ c) - c.rotate_left(11)
+    b = (b ^ a) - a.rotate_left(25)
+    c = (c ^ b) - b.rotate_left(16)
+    a = (a ^ c) - c.rotate_left(4)
+    b = (b ^ a) - a.rotate_left(14)
+    (c ^ b) - b.rotate_left(24)
 }
 
 /// Four little-endian bytes, reading zeros past the end.
 priv fn word(d: [u8], at: u64) -> u32 {
     let v: u32 = 0
-    for i in 0..4 { if at + i < d.len() { v = v | (d[at + i].to_u32() << (8 * i).to_u32()) } }
+    for i in 0..4 { if at + i < d.len() { v |= d[at + i].to_u32() << (8 * i).to_u32() } }
     v
 }
-
-@inline @overflow(wrap) priv fn rotate(v: u32, n: u32) -> u32 { (v << n) | (v >> (32 - n)) }
 
 /// Checks that the `size` bytes at `at` start with `sig` and are followed by their checksum.
 priv fn verify(d: [u8], at: u64, sig: [u8], size: u64) fails { Error } {
     expect(d, at, sig)?
     let body = span(d, at, size)?
-    if uint(d, at + size, 4)? != lookup3(body).to_u64() { fail Error.Corrupt { at } }
+    if uint(d, at + size, 4)? != lookup3(body).to_u64() { fail .Corrupt(at) }
 }

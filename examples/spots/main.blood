@@ -1,36 +1,43 @@
 namespace spots
 
-const USAGE: str = "usage: spots FILE.h5 PATH [STRONG.tsv]
+priv const USAGE: str = "usage: spots FILE.h5 PATH [STRONG.tsv]
 PATH is a dataset of 16-bit images, which may be behind a link into another file. The spots are
 printed as tab-separated values. STRONG.tsv gets the pixels that they are made of."
 
 /// How many links into other files are followed in a row.
-const MAX_FILES: u64 = 16
+priv const MAX_FILES: u64 = 16
 
-pub fn main() -> u8 { provide { std.sys.Host } { run() } }
-
-fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
-    if a.len() != 2 && a.len() != 3 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if a.len() != 2 && a.len() != 3 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
     try {
         find_spots(a[0], a[1], if a.len() == 3 { a[2].clone() } else { "" }, 0)?
         0
     } catch {
         // The path can come from a link, so it isn't safe to print.
-        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("spots: ${a[0]}, or a file that it leads to: $kind"); 1 }
-        e => { std.sys.Stdio.eprintln("spots: ${a[0]}: $e"); 1 }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("spots: ${a[0]}, or a file that it leads to: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("spots: ${a[0]}: $e")
+            1
+        }
     }
 }
 
-fn find_spots(name: str, path: str, strong: str, hops: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hdf5.Error } {
+priv fn find_spots(name: str, path: str, strong: str, hops: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     if f.resolve(path)? is .External { file, path: inner } {
-        if hops == MAX_FILES { fail hdf5.Error.LinkLoop }
+        if hops == MAX_FILES { fail .LinkLoop }
         return find_spots(std.path.join(std.path.parent(name) ?? ".", file), inner, strong, hops + 1)?
     }
     let ds = f.dataset(path)?
-    if ds.dims.len() != 3 { fail hdf5.Error.Mismatch }
+    if ds.dims.len() != 3 { fail .Mismatch }
     let (height, width) = (ds.dims[1], ds.dims[2])
     let o = Options {}
     let pixels: Vec<Pixel> = []
@@ -38,7 +45,7 @@ fn find_spots(name: str, path: str, strong: str, hops: u64) needs { std.sys.Fs, 
         let values = f.read_slice(ds, [i, 0, 0], [1, height, width])?.values<u16>()?
         for p in strong_pixels(Image { width, height, values }, i, o) { pixels.push(p) }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
     out.push_str("x\ty\tz\tcounts\tpixels\tx0\tx1\ty0\ty1\tz0\tz1\n")
     for s in group(pixels, width, o) {
         out.push_str("${s.x}\t${s.y}\t${s.z}\t${s.counts}\t${s.pixels}\t${s.x0}\t${s.x1}\t${s.y0}\t${s.y1}\t${s.z0}\t${s.z1}\n")
@@ -47,5 +54,5 @@ fn find_spots(name: str, path: str, strong: str, hops: u64) needs { std.sys.Fs, 
     if strong.is_empty() { return }
     out.clear()
     for p in pixels { out.push_str("${p.frame}\t${p.at}\n") }
-    std.sys.Fs.write(strong, std.bytes.Bytes.into_vec(move out))?
+    std.sys.Fs.write(strong, out.into_vec())?
 }
