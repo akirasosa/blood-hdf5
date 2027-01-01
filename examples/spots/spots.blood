@@ -26,7 +26,7 @@ pub struct Image {
 @derive(Copy, Eq, Show)
 pub struct Pixel { pub frame: u64, pub at: u64, pub value: u16 }
 
-@derive(Copy, Show)
+@derive(Show)
 pub struct Spot {
     pub x: f64
     pub y: f64
@@ -54,15 +54,15 @@ pub fn strong_pixels(img: Image, frame: u64, o: Options) -> Vec<Pixel> requires 
     out
 }
 
-const MASKED: u8 = 1
+priv const MASKED: u8 = 1
 /// More varied than a flat background would be.
-const DISPERSED: u8 = 2
+priv const DISPERSED: u8 = 2
 /// Dispersed, and so is everything around it.
-const OBJECT: u8 = 4
+priv const OBJECT: u8 = 4
 
 /// Sets `MASKED` and `DISPERSED`, keeping running sums of the window's columns.
 @overflow(wrap)
-fn mark_dispersed(img: Image, o: Options, mut state: Vec<u8>) {
+priv fn mark_dispersed(img: Image, o: Options, mut state: Vec<u8>) {
     let (w, h, r) = (img.width, img.height, o.half)
     let limit = img.invalid_from
     let count: Vec<u32> = Vec.filled(w, 0)
@@ -74,18 +74,34 @@ fn mark_dispersed(img: Image, o: Options, mut state: Vec<u8>) {
     for m in 0..side * side + 1 {
         bound.push(if m < 2 { 0.0 } else { std.f64.sqrt((2 * (m - 1)).to_f64()) })
     }
-    for y in 0..std.num.min(r, h) { add_row(img.values.view_of()[y * w..(y + 1) * w], limit, mut count, mut sum, mut square) }
+    for y in 0..std.num.min(r, h) { add_row(img.values[y * w..(y + 1) * w], limit, mut count, mut sum, mut square) }
     for y in 0..h {
-        if y + r < h { add_row(img.values.view_of()[(y + r) * w..(y + r + 1) * w], limit, mut count, mut sum, mut square) }
-        if y > r { drop_row(img.values.view_of()[(y - r - 1) * w..(y - r) * w], limit, mut count, mut sum, mut square) }
-        let row: [u16] = img.values.view_of()[y * w..(y + 1) * w]
-        let marks: [u8] = state.items.slice_mut(y * w, (y + 1) * w)
+        if y + r < h { add_row(img.values[(y + r) * w..(y + r + 1) * w], limit, mut count, mut sum, mut square) }
+        if y > r { drop_row(img.values[(y - r - 1) * w..(y - r) * w], limit, mut count, mut sum, mut square) }
+        let row: [u16] = img.values[y * w..(y + 1) * w]
+        let marks: [u8] = state.slice_mut(y * w, (y + 1) * w)
         let (m, x, q) = (0u64, 0u64, 0u64)
-        for i in 0..std.num.min(r, w) { m += count[i].to_u64(); x += sum[i].to_u64(); q += square[i] }
+        for i in 0..std.num.min(r, w) {
+            m += count[i].to_u64()
+            x += sum[i].to_u64()
+            q += square[i]
+        }
         for i in 0..w {
-            if i + r < w { m += count[i + r].to_u64(); x += sum[i + r].to_u64(); q += square[i + r] }
-            if i > r { let j = i - r - 1; m -= count[j].to_u64(); x -= sum[j].to_u64(); q -= square[j] }
-            if row[i] >= limit { marks[i] = MASKED | DISPERSED; continue }
+            if i + r < w {
+                m += count[i + r].to_u64()
+                x += sum[i + r].to_u64()
+                q += square[i + r]
+            }
+            if i > r {
+                let j = i - r - 1
+                m -= count[j].to_u64()
+                x -= sum[j].to_u64()
+                q -= square[j]
+            }
+            if row[i] >= limit {
+                marks[i] = MASKED | DISPERSED
+                continue
+            }
             if m < 2 { continue }
             let a = (m * q).to_i64() - (x * x).to_i64() - (x * (m - 1)).to_i64()
             if a.to_f64() > x.to_f64() * o.sigma_background * bound[m] { marks[i] = DISPERSED }
@@ -94,27 +110,27 @@ fn mark_dispersed(img: Image, o: Options, mut state: Vec<u8>) {
 }
 
 @overflow(wrap)
-fn add_row(row: [u16], limit: u16, mut count: [u32], mut sum: [u32], mut square: [u64]) {
+priv fn add_row(row: [u16], limit: u16, mut count: [u32], mut sum: [u32], mut square: [u64]) {
     for i in 0..row.len() {
-        let v = if row[i] < limit { row[i].to_u32() } else { 0u32 }
-        count[i] += if row[i] < limit { 1u32 } else { 0u32 }
+        let v = if row[i] < limit { row[i].to_u32() } else { 0 }
+        count[i] += if row[i] < limit { 1 } else { 0 }
         sum[i] += v
         square[i] += (v * v).to_u64()
     }
 }
 
 @overflow(wrap)
-fn drop_row(row: [u16], limit: u16, mut count: [u32], mut sum: [u32], mut square: [u64]) {
+priv fn drop_row(row: [u16], limit: u16, mut count: [u32], mut sum: [u32], mut square: [u64]) {
     for i in 0..row.len() {
-        let v = if row[i] < limit { row[i].to_u32() } else { 0u32 }
-        count[i] -= if row[i] < limit { 1u32 } else { 0u32 }
+        let v = if row[i] < limit { row[i].to_u32() } else { 0 }
+        count[i] -= if row[i] < limit { 1 } else { 0 }
         sum[i] -= v
         square[i] -= (v * v).to_u64()
     }
 }
 
 /// Marks and returns the valid pixels with nothing but dispersed pixels within `r` of them.
-fn erode(mut state: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u64> {
+priv fn erode(mut state: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for k in 0..state.len() {
         if state[k] != DISPERSED { continue }
@@ -125,7 +141,7 @@ fn erode(mut state: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u64> {
     out
 }
 
-fn all_dispersed(state: [u8], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
+priv fn all_dispersed(state: [u8], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> bool {
     for y in y0..y1 {
         for x in x0..x1 { if state[y * w + x] & DISPERSED == 0 { return false } }
     }
@@ -133,14 +149,17 @@ fn all_dispersed(state: [u8], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> boo
 }
 
 /// Compares a pixel with the mean of the valid pixels around it that aren't part of an object.
-fn is_strong(img: Image, state: [u8], k: u64, o: Options) -> bool {
+priv fn is_strong(img: Image, state: [u8], k: u64, o: Options) -> bool {
     let (w, r) = (img.width, o.half + 2)
     let (x, y) = (k % w, k / w)
     let (count, sum) = (0u64, 0u64)
     for j in std.num.max(y, r) - r..std.num.min(y + r + 1, img.height) {
         for i in std.num.max(x, r) - r..std.num.min(x + r + 1, w) {
             let at = j * w + i
-            if state[at] & (MASKED | OBJECT) == 0 { count += 1; sum += img.values[at].to_u64() }
+            if state[at] & (MASKED | OBJECT) == 0 {
+                count += 1
+                sum += img.values[at].to_u64()
+            }
         }
     }
     let mean = if count >= 2 { sum.to_f64() / count.to_f64() } else { 0.0 }
@@ -205,13 +224,13 @@ pub fn group(pixels: [Pixel], width: u64, o: Options) -> Vec<Spot> {
 }
 
 /// The first index from `from` on whose pixel is at or after the given place.
-fn seek(pixels: [Pixel], from: u64, frame: u64, at: u64) -> u64 {
+priv fn seek(pixels: [Pixel], from: u64, frame: u64, at: u64) -> u64 {
     let i = from
     while i < pixels.len() && (pixels[i].frame < frame || (pixels[i].frame == frame && pixels[i].at < at)) { i += 1 }
     i
 }
 
-fn find(mut parent: Vec<u64>, i: u64) -> u64 {
+priv fn find(mut parent: Vec<u64>, i: u64) -> u64 {
     let root = i
     while parent[root] != root {
         parent[root] = parent[parent[root]]
@@ -220,7 +239,7 @@ fn find(mut parent: Vec<u64>, i: u64) -> u64 {
     root
 }
 
-fn join(mut parent: Vec<u64>, a: u64, b: u64) {
+priv fn join(mut parent: Vec<u64>, a: u64, b: u64) {
     let (x, y) = (find(mut parent, a), find(mut parent, b))
     if x < y { parent[y] = x } else { parent[x] = y }
 }

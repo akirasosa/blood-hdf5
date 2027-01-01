@@ -1,0 +1,21 @@
+/// The SIMD part of Bitshuffle against the plain definition of what it does.
+namespace hdf5
+
+/// Bit `i` of plane `k` becomes bit `k` of byte `i`.
+priv fn join_bits_one_by_one(planes: [u8]) -> Vec<u8> {
+    let stride = planes.len() / 8
+    let out: Vec<u8> = Vec.filled(planes.len(), 0)
+    for i in 0..out.len() {
+        for k in 0..8 { out[i] |= (planes[k * stride + i / 8] >> (i % 8).to_u8() & 1) << k.to_u8() }
+    }
+    out
+}
+
+test "join_bits gives what joining bit by bit gives, at every number of SIMD steps and leftovers" {
+    for stride in [0u64, 1, 31, 32, 33, 64, 77] {
+        let planes = [(i * i * 31 + i * 7 + i / 8).to_u8() for i in 0u64..8 * stride]
+        let out: Vec<u8> = Vec.filled(planes.len(), 0)
+        join_bits(planes, mut out)
+        assert out == join_bits_one_by_one(planes)
+    }
+}

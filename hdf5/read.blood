@@ -14,21 +14,19 @@ pub fn File.read_slice(f: File, ds: Dataset, start: [u64], count: [u64]) -> Arra
 
 priv fn check_size(f: File, dims: [u64], size: u64) -> u64 fails { Error } {
     let n = times(product(dims)?, size)?
-    if n > f.max_bytes { fail Error.TooLarge }
+    if n > f.max_bytes { fail .TooLarge }
     n
 }
 
 priv fn check_box(dims: [u64], start: [u64], count: [u64]) fails { Error } {
-    if start.len() != dims.len() || count.len() != dims.len() { fail Error.Invalid }
-    for i in 0..dims.len() { if start[i] > dims[i] || count[i] > dims[i] - start[i] { fail Error.Invalid } }
+    if start.len() != dims.len() || count.len() != dims.len() { fail .Invalid }
+    for i in 0..dims.len() { if start[i] > dims[i] || count[i] > dims[i] - start[i] { fail .Invalid } }
 }
 
 /// `n` bytes that repeat the fill value.
 priv fn filled(n: u64, fill: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(n, 0)
-    let zero = true
-    for b in fill { if b != 0 { zero = false } }
-    if !zero { for i in 0..n { out[i] = fill[i % fill.len()] } }
+    if fill.any({ b => b != 0 }) { for i in 0..n { out[i] = fill[i % fill.len()] } }
     out
 }
 
@@ -40,18 +38,18 @@ priv fn read_region(f: File, ds: Dataset, start: [u64], count: [u64]) -> Vec<u8>
     let total = check_size(f, count, size)?
     match ds.layout {
         .Compact { at, size: stored } => {
-            if stored < ds.len() * size { fail Error.Corrupt { at } }
+            if stored < ds.len() * size { fail .Corrupt(at) }
             let out: Vec<u8> = Vec.filled(total, 0)
             copy_box(span(d, at, ds.len() * size)?, ds.dims, start, mut out, count, Vec.filled(count.len(), 0u64), count, size)
             out
         }
-        .Contiguous { at: .Some(at) } => {
+        .Contiguous(.Some(at)) => {
             let out: Vec<u8> = Vec.filled(total, 0)
             copy_box(span(d, at, ds.len() * size)?, ds.dims, start, mut out, count, Vec.filled(count.len(), 0u64), count, size)
             out
         }
-        .Contiguous { at: .None } => filled(total, ds.fill),
-        .Chunked { chunk } => {
+        .Contiguous(.None) => filled(total, ds.fill),
+        .Chunked(chunk) => {
             if total == 0 { return [] }
             if ds.chunks.is_empty() { return filled(total, ds.fill) }
             let raw = check_size(f, chunk, size)?
@@ -87,31 +85,30 @@ priv fn read_region(f: File, ds: Dataset, start: [u64], count: [u64]) -> Vec<u8>
                 let i = rank
                 while i > 0 {
                     i -= 1
-                    if place[i] < last[i] { place[i] += 1; break }
+                    if place[i] < last[i] {
+                        place[i] += 1
+                        break
+                    }
                     place[i] = first[i]
                     if i == 0 { return if exact { filled(total, ds.fill) } else { out } }
                 }
             }
             out
         }
-        .Virtual { .. } => fail Error.Unsupported { feature: .VirtualDataset },
-        .External => fail Error.Unsupported { feature: .ExternalStorage },
+        .Virtual => fail .Unsupported(.VirtualDataset),
+        .External => fail .Unsupported(.ExternalStorage),
     }
 }
 
 priv fn find_chunk(chunks: [Chunk], number: u64) -> Option<Chunk> {
-    let (low, high) = (0u64, chunks.len())
-    while low < high {
-        let mid = (low + high) / 2
-        if chunks[mid].number < number { low = mid + 1 } else { high = mid }
-    }
-    if low < chunks.len() && chunks[low].number == number { .Some(chunks[low]) } else { .None }
+    let i = chunks.partition_point { c => c.number < number }
+    if i < chunks.len() && chunks[i].number == number { .Some(chunks[i]) } else { .None }
 }
 
 /// Copies a box of `n` elements along each dimension between two row-major arrays. Both arrays
 /// hold the whole box.
 priv fn copy_box(from: [u8], from_dims: [u64], from_at: [u64], mut to: [u8], to_dims: [u64], to_at: [u64], n: [u64], size: u64) {
-    for x in n { if x == 0 { return } }
+    if n.any({ x => x == 0 }) { return }
     // Rows that fill both arrays can be copied together.
     let run = size
     let outer = n.len()
@@ -124,7 +121,7 @@ priv fn copy_box(from: [u8], from_dims: [u64], from_at: [u64], mut to: [u8], to_
     loop {
         let (a, b) = (0u64, 0u64)
         for i in 0..n.len() {
-            let p = if i < outer { place[i] } else { 0u64 }
+            let p = if i < outer { place[i] } else { 0 }
             a = a * from_dims[i] + from_at[i] + p
             b = b * to_dims[i] + to_at[i] + p
         }

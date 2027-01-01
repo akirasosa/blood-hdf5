@@ -13,11 +13,11 @@ pub fn File.attributes(f: File, path: str) -> Vec<Attribute> fails { Error } {
         let a = f.with_max_bytes(room).attribute_at(at, mut types)?
         let used = a.name.len() + a.value.bytes.len() + weight(a.value.datatype)
         for v in a.value.heap { used += v.len() }
-        if used > room { fail Error.TooLarge }
+        if used > room { fail .TooLarge }
         room -= used
         out.push(a)
     }
-    out.sort_by { (a: Attribute, b: Attribute) -> Ordering => a.name.cmp(b.name) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
     out
 }
 
@@ -38,7 +38,7 @@ pub fn File.attribute(f: File, path: str, name: str) -> Array fails { Error } {
             return f.attribute_at(at, mut types)?.value
         }
     }
-    fail Error.NotFound
+    fail .NotFound
 }
 
 /// Where each attribute message starts.
@@ -50,20 +50,20 @@ priv fn attribute_places(d: [u8], header: u64) -> Vec<u64> fails { Error } {
             out.push(m.at)
         } else if m.kind == ATTRIBUTE_INFO {
             // Many attributes, or large ones, are in a fractal heap.
-            let at = m.at + 2 + (if uint(d, m.at + 1, 1)? & 1 == 1 { 2u64 } else { 0u64 })
+            let at = m.at + 2 + (if uint(d, m.at + 1, 1)? & 1 == 1 { 2 } else { 0 })
             let .Some(heap) = maybe_address(d, at)? else { continue }
             let h = open_heap(d, heap)?
             let tree = address(d, at + 8)?
             let found = records(d, tree, 8, .None)?
-            if found.size != h.id_size + 9 { fail Error.Corrupt { at: tree } }
+            if found.size != h.id_size + 9 { fail .Corrupt(tree) }
             for r in found.at {
-                if uint(d, r + h.id_size, 1)? & 2 != 0 { fail Error.Unsupported { feature: .SharedMessage } }
+                if uint(d, r + h.id_size, 1)? & 2 != 0 { fail .Unsupported(.SharedMessage) }
                 let (place, size) = heap_object(d, mut h, r)?
                 let _ = span(d, place, size)?
                 // Different attributes are in different places.
                 used += size
                 let h = attribute_head(d, place)?
-                if used > d.len() || 8 + h.name + h.datatype + h.space > size { fail Error.Corrupt { at: heap } }
+                if used > d.len() || 8 + h.name + h.datatype + h.space > size { fail .Corrupt(heap) }
                 out.push(place)
             }
         }
@@ -72,18 +72,19 @@ priv fn attribute_places(d: [u8], header: u64) -> Vec<u64> fails { Error } {
 }
 
 /// The sizes at the start of an attribute message, and where its name starts.
+@derive(Copy)
 priv struct AttributeHead { version: u64, flags: u64, name: u64, datatype: u64, space: u64, at: u64 }
 
 priv fn attribute_head(d: [u8], at: u64) -> AttributeHead fails { Error } {
     let version = uint(d, at, 1)?
-    if version == 0 || version > 3 { fail Error.Corrupt { at } }
+    if version == 0 || version > 3 { fail .Corrupt(at) }
     AttributeHead {
         version,
-        flags: if version == 1 { 0u64 } else { uint(d, at + 1, 1)? },
+        flags: if version == 1 { 0 } else { uint(d, at + 1, 1)? },
         name: uint(d, at + 2, 2)?,
         datatype: uint(d, at + 4, 2)?,
         space: uint(d, at + 6, 2)?,
-        at: at + (if version == 3 { 9u64 } else { 8u64 }),
+        at: at + (if version == 3 { 9 } else { 8 }),
     }
 }
 
@@ -98,7 +99,7 @@ priv fn weight(t: Datatype) -> u64 {
     match t {
         .Compound { fields, .. } => { for f in fields { n += f.name.len() + weight(f.datatype) } }
         .Enum { members, .. } => { for m in members { n += 128 + m.name.len() } }
-        .Array { of, .. } | .Sequence { of } => { n += weight(of.view()) }
+        .Array { of, .. } | .Sequence(of) => { n += weight(of.view()) }
         .Opaque { tag, .. } => { n += tag.len() }
         _ => (),
     }
@@ -113,7 +114,10 @@ priv fn File.attribute_at(f: File, start: u64, mut types: std.BTreeMap<u64, Data
     // The first version padded each part to a multiple of 8 bytes.
     let old = h.version == 1
     let at = h.at + (if old { pad8(h.name) } else { h.name })
-    let datatype = if h.flags & 1 == 0 { let _ = span(d, at, h.datatype)?; read_datatype(d[0..at + h.datatype], at)? } else {
+    let datatype = if h.flags & 1 == 0 {
+        let _ = span(d, at, h.datatype)?
+        read_datatype(d[0..at + h.datatype], at)?
+    } else {
         let holder = shared_header(d, at)?
         if types.get_cloned(holder) is .Some(t) { t } else {
             let m = shared(d, DATATYPE, at)?
