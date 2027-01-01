@@ -1,6 +1,6 @@
 namespace h5
 
-const USAGE: str = "usage: h5 list FILE [PATH]             list the objects under the root group, or the links of a group
+priv const USAGE: str = "usage: h5 list FILE [PATH]             list the objects under the root group, or the links of a group
        h5 show FILE PATH               show an object's type, shape and attributes, and its first values
        h5 raw FILE PATH OUT            write a dataset's stored bytes to a file
        h5 image FILE PATH INDEX OUT    write one image of a stack to a file
@@ -8,14 +8,12 @@ const USAGE: str = "usage: h5 list FILE [PATH]             list the objects unde
        h5 digest FILE                  print a CRC-32 of every dataset and attribute"
 
 /// How many links into other files are followed in a row.
-const MAX_FILES: u64 = 16
+priv const MAX_FILES: u64 = 16
 
-pub fn main() -> u8 { provide { std.sys.Host } { run() } }
-
-fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let a = std.os.args()
     let command = if a.len() > 1 { a[0].clone() } else { "" }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
     let code: u8 = try {
         if command == "list" && a.len() <= 3 {
             list(a[1], if a.len() == 3 { a[2].clone() } else { "" }, mut out)?
@@ -32,7 +30,10 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             let level: Option<u8> = .None
             if a.len() == 4 {
                 let n = std.num.parse_u64(a[3]) ?? 99
-                if n > 9 { std.sys.Stdio.eprintln(USAGE); return 2 }
+                if n > 9 {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2
+                }
                 level = .Some(n.to_u8())
             }
             let (copy, skipped) = repack(a[1], level)?
@@ -47,24 +48,32 @@ fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         0
     } catch {
-        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("h5: ${plain(path)}: $kind"); 1 }
-        hdf5.Error.External => { std.sys.Stdio.eprintln("h5: that path leads into another file; `h5 list` shows which"); 1 }
-        e => { std.sys.Stdio.eprintln("h5: ${a[1]}: $e"); 1 }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("h5: ${plain(path)}: $kind")
+            1
+        }
+        hdf5.Error.External => {
+            std.sys.Stdio.eprintln("h5: that path leads into another file; `h5 list` shows which")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("h5: ${a[1]}: $e")
+            1
+        }
     }
-    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError => return 1 }
     code
 }
 
-fn folder(path: str) -> str { std.path.parent(path) ?? "." }
+priv fn folder(path: str) -> str { std.path.parent(path) ?? "." }
 
 /// Shows control characters as `\x1b`, since a terminal would act on them.
-fn plain(s: str) -> str {
+priv fn plain(s: str) -> str {
     let out = ""
     for c: u32 in s.chars() {
         if c < 32 || (c >= 127 && c < 160) {
-            let digits = "0123456789abcdef"
-            let (high, low) = ((c / 16).to_u64(), (c % 16).to_u64())
-            out.push("\\x${digits[high..high + 1]}${digits[low..low + 1]}")
+            out.push("\\x")
+            out.push_hex_u64(c.to_u64(), 2)
         } else {
             out.push_char(std.text.Char(c))
         }
@@ -72,16 +81,16 @@ fn plain(s: str) -> str {
     out
 }
 
-fn target_text(t: hdf5.Target) -> str {
+priv fn target_text(t: hdf5.Target) -> str {
     match t {
-        .Object { .. } => "",
-        .Soft { path } => " -> $path",
+        .Object => "",
+        .Soft(path) => " -> $path",
         .External { file, path } => " -> $file:$path",
-        .Other { kind } => " -> link of kind $kind",
+        .Other(kind) => " -> link of kind $kind",
     }
 }
 
-fn list(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn list(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     if path.is_empty() {
@@ -91,7 +100,7 @@ fn list(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fai
     for l in f.links(path)? { out.push_str("${plain(l.name)}${plain(target_text(l.target))}\n") }
 }
 
-fn kind_text(f: hdf5.File, path: str) -> str fails { hdf5.Error } {
+priv fn kind_text(f: hdf5.File, path: str) -> str fails { hdf5.Error } {
     match f.kind(path)? {
         .Group => "group",
         .Datatype => "datatype",
@@ -103,77 +112,81 @@ fn kind_text(f: hdf5.File, path: str) -> str fails { hdf5.Error } {
 }
 
 /// A short name for a type, like NumPy's.
-fn type_text(t: hdf5.Datatype) -> str {
+priv fn type_text(t: hdf5.Datatype) -> str {
     match t {
         .Int { size, signed, big_endian, .. } => "${if big_endian { ">" } else { "" }}${if signed { "i" } else { "u" }}${8 * size}",
         .Float { size, big_endian, .. } => "${if big_endian { ">" } else { "" }}f${8 * size}",
         .Text { size, .. } => "text[$size]",
-        .VarText { .. } => "text",
-        .Sequence { of } => "list(${type_text(of.view())})",
+        .VarText => "text",
+        .Sequence(of) => "list(${type_text(of.view())})",
         .Compound { fields, .. } => "{${std.text.join([ "${f.name}: ${type_text(f.datatype)}" for f in fields ], ", ")}}",
         .Enum { of, members } => "enum ${type_text(of.view())} {${std.text.join([ "${m.name}=${m.value}" for m in members ], ", ")}}",
         .Array { of, dims } => "${type_text(of.view())}$dims",
         .Opaque { size, .. } => "opaque[$size]",
         .Bitfield { size, .. } => "bits${8 * size}",
-        .Reference { .. } => "reference",
+        .Reference => "reference",
         .Other { size, .. } => "bytes[$size]",
     }
 }
 
-fn show(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn show(name: str, path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     out.push_str("${plain(path)}\t${plain(kind_text(f, path)?)}\n")
-    for a in f.attributes(path)? { out.push_str("  @${plain(a.name)} = ${plain(sample(a.value))}\n") }
+    for a in f.attributes(path)? { out.push_str("  @${plain(a.name)} = ${plain(sample(a.value)?)}\n") }
     if f.kind(path)? != .Dataset { return }
     let ds = f.dataset(path)?
-    if ds.layout is .Chunked { chunk } { out.push_str("  chunks of $chunk, ${ds.stored_chunks().len()} stored\n") }
+    if ds.layout is .Chunked(chunk) { out.push_str("  chunks of $chunk, ${ds.stored_chunks().len()} stored\n") }
     for x in ds.filters { out.push_str("  filter ${x.id} ${x.params}\n") }
     // One row is enough for a look.
     let dims = f.virtual_dims(ds, folder(name))?
     let count = [if i + 1 == dims.len() { std.num.min(dims[i], 10) } else { std.num.min(dims[i], 1) } for i in 0..dims.len()]
-    out.push_str("  ${plain(sample(f.read_virtual_slice(ds, folder(name), Vec.filled(dims.len(), 0u64), count)?))}\n")
+    out.push_str("  ${plain(sample(f.read_virtual_slice(ds, folder(name), Vec.filled(dims.len(), 0u64), count)?)?)}\n")
 }
 
-fn sample(a: hdf5.Array) -> str {
+priv fn sample(a: hdf5.Array) -> str fails { hdf5.Error } {
     if a.null { return "empty" }
     let n = std.num.min(a.len(), 10)
     let dots = if a.len() > n { ", ..." } else { "" }
     let shown: Vec<str> = try {
         match a.datatype {
-            .Text { .. } | .VarText { .. } => ["\"$t\"" for t in a.texts()?],
-            .Float { .. } => ["$x" for x in a.values<f64>()?],
-            .Int { .. } | .Enum { .. } => ["$x" for x in a.values<i64>()?],
+            .Text | .VarText => ["\"$t\"" for t in a.texts()?],
+            .Float => ["$x" for x in a.values<f64>()?],
+            .Int | .Enum => ["$x" for x in a.values<i64>()?],
             _ => return "${a.len()} of ${type_text(a.datatype)}",
         }
-    } catch { _ => return "${a.len()} of ${type_text(a.datatype)}" }
+    } catch {
+        // Text that isn't UTF-8, or a number above the largest `i64`.
+        hdf5.Error.Mismatch | hdf5.Error.OutOfRange => return "${a.len()} of ${type_text(a.datatype)}"
+        _ => ?
+    }
     if a.dims.is_empty() && shown.len() == 1 { return shown[0].clone() }
     "[${std.text.join(shown.slice(0, n), ", ")}$dots]"
 }
 
 /// Writes one image of a `[images, height, width]` dataset, following a link into another file.
-fn image(name: str, path: str, index: u64, to: str, hops: u64) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn image(name: str, path: str, index: u64, to: str, hops: u64) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     if f.resolve(path)? is .External { file, path: inner } {
-        if hops == MAX_FILES { fail hdf5.Error.LinkLoop }
+        if hops == MAX_FILES { fail .LinkLoop }
         return image(std.path.join(folder(name), file), inner, index, to, hops + 1)?
     }
     let ds = f.dataset(path)?
     let dims = f.virtual_dims(ds, folder(name))?
-    if dims.len() != 3 { fail hdf5.Error.Invalid }
+    if dims.len() != 3 { fail .Invalid }
     std.sys.Fs.write(to, f.read_virtual_slice(ds, folder(name), [index, 0, 0], [1, dims[1], dims[2]])?.bytes)?
 }
 
 /// Copies a file, and also returns what couldn't be copied.
-fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     let w = hdf5.Writer.new()
     let skipped: Vec<str> = []
     // Where each object was first found, since it can have several names.
-    let seen: std.BTreeMap<u64, str> = std.BTreeMap.new<u64, str>()
-    if f.resolve("/")? is .Object { at } { seen.insert(at, "/") }
+    let seen = std.BTreeMap.new<u64, str>()
+    if f.resolve("/")? is .Object(at) { seen.insert(at, "/") }
     let groups: Vec<str> = ["/"]
     copy_attributes(f, "/", mut w, mut skipped)?
     let i: u64 = 0
@@ -184,18 +197,24 @@ fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.sys.F
             let path = if group == "/" { "/${l.name}" } else { "$group/${l.name}" }
             try {
                 match l.target {
-                    .Soft { path: other } => w.soft_link(path, other)?,
+                    .Soft(other) => w.soft_link(path, other)?,
                     .External { file, path: other } => w.external_link(path, file, other)?,
-                    .Other { kind } => { skipped.push("$path: link of kind $kind") }
-                    .Object { at } => {
+                    .Other(kind) => { skipped.push("$path: link of kind $kind") }
+                    .Object(at) => {
                         if seen.get_cloned(at) is .Some(first) {
                             w.hard_link(path, first)?
                             continue
                         }
                         match f.kind(path)? {
-                            .Group => { w.group(path)?; groups.push(path.clone()) }
+                            .Group => {
+                                w.group(path)?
+                                groups.push(path.clone())
+                            }
                             .Dataset => copy_dataset(f, name, path, level, mut w, mut skipped)?,
-                            .Datatype => { skipped.push("$path: named datatype"); continue }
+                            .Datatype => {
+                                skipped.push("$path: named datatype")
+                                continue
+                            }
                         }
                         seen.insert(at, path.clone())
                         copy_attributes(f, path, mut w, mut skipped)?
@@ -207,38 +226,42 @@ fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.sys.F
     (w.finish()?, skipped)
 }
 
-fn copy_attributes(f: hdf5.File, path: str, mut w: hdf5.Writer, mut skipped: Vec<str>) fails { hdf5.Error } {
+priv fn copy_attributes(f: hdf5.File, path: str, mut w: hdf5.Writer, mut skipped: Vec<str>) fails { hdf5.Error } {
     for a in f.attribute_names(path)? {
         try { w.attribute_array(path, a, f.attribute(path, a)?)? } catch { e => { skipped.push("$path@$a: $e") } }
     }
 }
 
-fn copy_dataset(f: hdf5.File, name: str, path: str, level: Option<u8>, mut w: hdf5.Writer, mut skipped: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn copy_dataset(f: hdf5.File, name: str, path: str, level: Option<u8>, mut w: hdf5.Writer, mut skipped: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let ds = f.dataset(path)?
     let a = f.read_virtual(ds, folder(name))?
     let storage = hdf5.Storage {}
     // The dimensions of an array type have become dimensions of the values.
     if ds.dims == a.dims {
         storage.max_dims = ds.max_dims.clone()
-        if ds.layout is .Chunked { chunk } { storage.chunk = chunk.clone() }
+        if ds.layout is .Chunked(chunk) { storage.chunk = chunk.clone() }
     }
     if !ds.fill.is_empty() {
         if a.datatype.is_variable() || ds.fill.len() != a.datatype.size() { skipped.push("$path: fill value") } else { storage.fill = ds.fill.clone() }
     }
-    if level.is_some() && !a.dims.is_empty() && !a.null { storage.gzip = level; storage.shuffle = true; storage.fletcher32 = true }
+    if level.is_some() && !a.dims.is_empty() && !a.null {
+        storage.gzip = level
+        storage.shuffle = true
+        storage.fletcher32 = true
+    }
     w.write_array(path, a, storage)?
 }
 
 /// Prints one line for each value that this package can read, for comparing it with other readers.
 /// Values of more than 256 MiB are left out, and names are printed as they are, without [[plain]].
-fn digest(bytes: [u8], dir: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { hdf5.Error } {
+priv fn digest(bytes: [u8], dir: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { hdf5.Error } {
     let f = hdf5.File.parse(bytes)?.with_max_bytes(1 << 28)
     let paths: Vec<str> = ["/"]
     for p in f.paths()? { paths.push(p.clone()) }
     for p in paths {
         try {
-            for l in f.links(p)? { out.push_str("link\t$p\t${l.name}${target_text(l.target)}\n") }
-        } catch { hdf5.Error.NotFound => (), e => { out.push_str("error\t$p\t$e\n") } }
+            if f.kind(p)? == .Group { for l in f.links(p)? { out.push_str("link\t$p\t${l.name}${target_text(l.target)}\n") } }
+        } catch { e => { out.push_str("error\t$p\t$e\n") } }
         try {
             for a in f.attribute_names(p)? {
                 try { out.push_str("attribute\t$p\t$a\t${describe(f.attribute(p, a)?)?}\n") } catch { e => { out.push_str("error\t$p@$a\t$e\n") } }
@@ -250,23 +273,29 @@ fn digest(bytes: [u8], dir: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } 
     }
 }
 
-fn describe(a: hdf5.Array) -> str fails { hdf5.Error } {
+priv fn describe(a: hdf5.Array) -> str fails { hdf5.Error } {
     if a.null { return "empty" }
     "${a.dims}\t${std.hash.crc32(flat(a)?)}"
 }
 
 /// The values as bytes that don't depend on how they are stored: numbers as they are, and values
 /// of variable length after their length.
-fn flat(a: hdf5.Array) -> Vec<u8> fails { hdf5.Error } {
+priv fn flat(a: hdf5.Array) -> Vec<u8> fails { hdf5.Error } {
     match a.datatype {
-        .VarText { .. } | .Text { .. } => {
+        .VarText | .Text => {
             let out: Vec<u8> = []
-            for t in a.text_bytes()? { out.push_u32_le(t.len().to_u32()); out.push_bytes(t) }
+            for t in a.text_bytes()? {
+                out.push_u32_le(t.len().to_u32())
+                out.push_bytes(t)
+            }
             out
         }
-        .Sequence { .. } => {
+        .Sequence => {
             let out: Vec<u8> = []
-            for s in a.sequences()? { out.push_u32_le(s.len().to_u32()); out.push_bytes(flat(s)?) }
+            for s in a.sequences()? {
+                out.push_u32_le(s.len().to_u32())
+                out.push_bytes(flat(s)?)
+            }
             out
         }
         .Compound { fields, .. } => {

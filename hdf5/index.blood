@@ -51,7 +51,10 @@ priv fn Collector.add_number(mut c: Collector, number: u64, at: u64, size: u64, 
     let rest = number
     for i in 0..c.order.len() {
         let (dim, count) = c.order[i]
-        if i + 1 == c.order.len() { c.scaled[dim] = rest; break }
+        if i + 1 == c.order.len() {
+            c.scaled[dim] = rest
+            break
+        }
         c.scaled[dim] = rest % count
         rest /= count
     }
@@ -61,15 +64,15 @@ priv fn Collector.add_number(mut c: Collector, number: u64, at: u64, size: u64, 
 /// Counts `n` more entries of the index.
 priv fn Collector.count(mut c: Collector, d: [u8], at: u64, n: u64) fails { Error } {
     c.read += n
-    if c.read > d.len() / 8 { fail Error.Corrupt { at } }
+    if c.read > d.len() / 8 { fail .Corrupt(at) }
 }
 
 /// Lists the chunks of `ds` that are inside its current size, in the order of their numbers.
 priv fn find_chunks(d: [u8], ds: Dataset, chunk: [u64], index: Index, at: u64) -> Vec<Chunk> fails { Error } {
     let raw = times(product(chunk)?, ds.datatype.size())?
     if at == UNDEFINED || ds.len() == 0 { return [] }
-    if at >= d.len() { fail Error.Truncated }
-    let whole_edges = match index { .Fixed { whole_edges } | .Extensible { whole_edges } | .Tree2 { whole_edges } => whole_edges, _ => true }
+    if at >= d.len() { fail .Truncated }
+    let whole_edges = match index { .Fixed(whole_edges) | .Extensible(whole_edges) | .Tree2(whole_edges) => whole_edges, _ => true }
     let c = Collector { out: [], dims: ds.dims.clone(), chunk: chunk.to_vec(), whole_edges, order: [], scaled: Vec.filled(chunk.len(), 0), raw, read: 0 }
     // The unlimited dimension counts as the slowest one.
     let slowest: u64 = 0
@@ -86,21 +89,21 @@ priv fn find_chunks(d: [u8], ds: Dataset, chunk: [u64], index: Index, at: u64) -
         .Implicit => {
             let count: u64 = 1
             for (_, n) in c.order {
-                if count > d.len() / n { fail Error.Truncated }
+                if count > d.len() / n { fail .Truncated }
                 count *= n
             }
-            if count > (d.len() - at) / raw { fail Error.Truncated }
+            if count > (d.len() - at) / raw { fail .Truncated }
             for i in 0..count { c.add_number(i, at + i * raw, raw, 0) }
         }
-        .Fixed { .. } => fixed_array(d, at, mut c)?,
-        .Extensible { .. } => extensible_array(d, at, mut c)?,
-        .Tree2 { .. } => new_tree(d, at, filtered, mut c)?,
+        .Fixed => fixed_array(d, at, mut c)?,
+        .Extensible => extensible_array(d, at, mut c)?,
+        .Tree2 => new_tree(d, at, filtered, mut c)?,
         .Tree => old_tree(d, at, mut c)?,
     }
     let Collector { out, .. } = move c
     let sorted = true
     for i in 1..out.len() { if out[i].number < out[i - 1].number { sorted = false } }
-    if !sorted { out.sort_by { (a: Chunk, b: Chunk) -> Ordering => a.number.cmp(b.number) } }
+    if !sorted { out.sort_by { a, b => a.number.cmp(b.number) } }
     out
 }
 
@@ -113,17 +116,20 @@ priv fn old_tree(d: [u8], tree: u64, mut c: Collector) fails { Error } {
         let at = nodes[next]
         next += 1
         expect(d, at, b"TREE")?
-        if uint(d, at + 4, 1)? != 1 { fail Error.Corrupt { at } }
+        if uint(d, at + 4, 1)? != 1 { fail .Corrupt(at) }
         let level = uint(d, at + 5, 1)?
         let count = uint(d, at + 6, 2)?
         c.count(d, at, count)?
         for i in 0..count {
             let k = at + 24 + (key + 8) * i
             let child = address(d, k + key)?
-            if level > 0 { nodes.push(child); continue }
+            if level > 0 {
+                nodes.push(child)
+                continue
+            }
             for j in 0..rank {
                 let origin = uint(d, k + 8 + 8 * j, 8)?
-                if origin % c.chunk[j] != 0 { fail Error.Corrupt { at: k } }
+                if origin % c.chunk[j] != 0 { fail .Corrupt(k) }
                 c.scaled[j] = origin / c.chunk[j]
             }
             c.add(child, uint(d, k, 4)?, uint(d, k + 4, 4)?)
@@ -149,7 +155,7 @@ priv fn entries(d: [u8], at: u64, n: u64, size: u64, first: u64, mut c: Collecto
 priv fn entry_size(d: [u8], array: u64) -> u64 fails { Error } {
     let size = uint(d, array + 6, 1)?
     let ok = match uint(d, array + 5, 1)? { 0 => size == 8, 1 => size > 12 && size <= 20, _ => false }
-    if !ok { fail Error.Corrupt { at: array } }
+    if !ok { fail .Corrupt(array) }
     size
 }
 
@@ -157,7 +163,7 @@ priv fn entry_size(d: [u8], array: u64) -> u64 fails { Error } {
 /// own checksum.
 priv fn pages(d: [u8], bitmap: u64, bit: u64, at: u64, n: u64, page: u64, size: u64, first: u64, mut c: Collector) fails { Error } {
     for i in 0..div_up(n, page) {
-        if uint(d, bitmap + (bit + i) / 8, 1)? & (128u64 >> ((bit + i) % 8)) == 0 { continue }
+        if uint(d, bitmap + (bit + i) / 8, 1)? & (128 >> ((bit + i) % 8)) == 0 { continue }
         let count = std.num.min(page, n - i * page)
         let start = plus(at, i * (page * size + 4))?
         verify(d, start, b"", count * size)?
@@ -171,8 +177,8 @@ priv fn fixed_array(d: [u8], array: u64, mut c: Collector) fails { Error } {
     let bits = uint(d, array + 7, 1)?
     let n = uint(d, array + 8, 8)?
     let .Some(block) = maybe_address(d, array + 16)? else { return }
-    if bits > 32 { fail Error.Corrupt { at: array } }
-    if n > d.len() / size { fail Error.Truncated }
+    if bits > 32 { fail .Corrupt(array) }
+    if n > d.len() / size { fail .Truncated }
     let page = 1u64 << bits
     if n <= page {
         verify(d, block, b"FADB", 14 + n * size)?
@@ -196,10 +202,10 @@ priv fn extensible_array(d: [u8], array: u64, mut c: Collector) fails { Error } 
     let pointers = uint(d, array + 10, 1)?
     let page_bits = uint(d, array + 11, 1)?
     let .Some(index) = maybe_address(d, array + 60)? else { return }
-    if bits > 40 || least == 0 || pointers == 0 || page_bits > 32 || log2(least) > bits { fail Error.Corrupt { at: array } }
+    if bits > 40 || least == 0 || pointers == 0 || page_bits > 32 || log2(least) > bits { fail .Corrupt(array) }
     let steps = 1 + bits - log2(least)
     let early = 2 * log2(pointers)
-    if early > steps { fail Error.Corrupt { at: array } }
+    if early > steps { fail .Corrupt(array) }
     let page = 1u64 << page_bits
     let blocks = 2 * (pointers - 1)
     verify(d, index, b"EAIB", 14 + direct * size + 8 * (blocks + steps - early))?
@@ -224,8 +230,11 @@ priv fn extensible_array(d: [u8], array: u64, mut c: Collector) fails { Error } 
         }
         let secondary = maybe_address(d, at)?
         at += 8
-        let .Some(second) = secondary else { first += count * n; continue }
-        let bitmap = if n > page { (n / page + 7) / 8 } else { 0u64 }
+        let .Some(second) = secondary else {
+            first += count * n
+            continue
+        }
+        let bitmap = if n > page { (n / page + 7) / 8 } else { 0 }
         verify(d, second, b"EASB", head + count * (bitmap + 8))?
         for i in 0..count {
             if maybe_address(d, second + head + count * bitmap + 8 * i)? is .Some(block) {
@@ -245,11 +254,11 @@ priv fn extensible_array(d: [u8], array: u64, mut c: Collector) fails { Error } 
 
 priv fn new_tree(d: [u8], tree: u64, filtered: bool, mut c: Collector) fails { Error } {
     let rank = c.chunk.len()
-    let found = records(d, tree, if filtered { 11u64 } else { 10u64 }, .None)?
-    if found.size <= 8 * rank { fail Error.Corrupt { at: tree } }
+    let found = records(d, tree, if filtered { 11 } else { 10 }, .None)?
+    if found.size <= 8 * rank { fail .Corrupt(tree) }
     let place = found.size - 8 * rank
     let right = if filtered { place > 12 && place <= 20 } else { place == 8 }
-    if !right { fail Error.Corrupt { at: tree } }
+    if !right { fail .Corrupt(tree) }
     for at in found.at {
         for i in 0..rank { c.scaled[i] = uint(d, at + place + 8 * i, 8)? }
         let (size, skipped) = if filtered { (uint(d, at + 8, place - 12)?, uint(d, at + place - 4, 4)?) } else { (c.raw, 0u64) }

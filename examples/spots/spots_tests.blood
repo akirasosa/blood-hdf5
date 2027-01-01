@@ -1,7 +1,7 @@
 namespace spots
 
 /// A flat background of 2 with one 3x3 spot, centered on column 20, row `y`.
-fn image(y: u64) -> Image {
+priv fn image(y: u64) -> Image {
     let values: Vec<u16> = Vec.filled(40 * 40, 2)
     for j in y - 1..y + 2 { for i in 19..22 { values[j * 40 + i] = 50 } }
     values[y * 40 + 20] = 200

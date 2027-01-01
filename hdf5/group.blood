@@ -31,50 +31,52 @@ pub fn File.resolve(f: File, path: str) -> Target fails { Error } {
     // The names still to follow, last first.
     let rest = path.split("/")
     rest.reverse()
-    while !rest.is_empty() {
-        let name = rest[rest.len() - 1].clone()
-        rest.truncate(rest.len() - 1)
+    while rest.try_pop() is .Some(name) {
         if name.is_empty() || name == "." { continue }
         // A single link can hold thousands of names.
         steps += 1
-        if steps > 10_000 { fail Error.LinkLoop }
+        if steps > 10_000 { fail .LinkLoop }
         match find_link(f.bytes, at, name)? {
-            .Object { at: next } => { at = next }
-            .Soft { path: inner } => {
+            .Object(next) => { at = next }
+            .Soft(inner) => {
                 hops += 1
-                if hops > MAX_HOPS { fail Error.LinkLoop }
+                if hops > MAX_HOPS { fail .LinkLoop }
                 if inner.starts_with("/") { at = f.root }
                 let parts = inner.split("/")
                 parts.reverse()
-                for p in parts { rest.push(p.clone()) }
+                rest.append_move(move parts)
             }
             .External { file, path: inner } => {
                 let full = inner.clone()
-                while !rest.is_empty() {
-                    let p = rest[rest.len() - 1].clone()
-                    rest.truncate(rest.len() - 1)
-                    if !p.is_empty() { full.push("/"); full.push(p) }
+                while rest.try_pop() is .Some(p) {
+                    if !p.is_empty() {
+                        full.push("/")
+                        full.push(p)
+                    }
                 }
                 return .External { file: file.clone(), path: full }
             }
-            .Other { .. } => fail Error.NotFound,
+            .Other => fail .NotFound,
         }
     }
-    .Object { at }
+    .Object(at)
 }
 
 /// Follows `path` to an object in this file.
 priv fn locate(f: File, path: str) -> u64 fails { Error } {
     match f.resolve(path)? {
-        .Object { at } => at,
-        .External { .. } => fail Error.External,
-        _ => fail Error.NotFound,
+        .Object(at) => at,
+        .External => fail .External,
+        _ => fail .NotFound,
     }
 }
 
 /// Says whether `path` leads to an object in this file.
 pub fn File.contains(f: File, path: str) -> bool fails { Error } {
-    try { let _ = locate(f, path)?; true } catch { Error.NotFound | Error.External => false, _ => ? }
+    try {
+        let _ = locate(f, path)?
+        true
+    } catch { Error.NotFound | Error.External => false, _ => ? }
 }
 
 pub fn File.kind(f: File, path: str) -> Kind fails { Error } { kind_at(f.bytes, locate(f, path)?)? }
@@ -104,18 +106,16 @@ pub fn File.paths(f: File) -> Vec<str> fails { Error } {
     let seen = std.BTreeSet.new<u64>()
     let todo: Vec<(str, u64)> = [("", f.root)]
     let room = f.max_bytes
-    while !todo.is_empty() {
-        let (path, at) = todo[todo.len() - 1].clone()
-        todo.truncate(todo.len() - 1)
+    while todo.try_pop() is .Some((path, at)) {
         if !seen.insert(at) { continue }
         if !path.is_empty() { out.push(path.clone()) }
         if kind_at(f.bytes, at)? != .Group { continue }
         let links = links_at(f.bytes, at)?
         links.reverse()
         for l in links {
-            if l.target is .Object { at: child } && !seen.contains(child) {
+            if l.target is .Object(child) && !seen.contains(child) {
                 let full = "$path/${l.name}"
-                if full.len() + 32 > room { fail Error.TooLarge }
+                if full.len() + 32 > room { fail .TooLarge }
                 room -= full.len() + 32
                 todo.push((full, child))
             }
@@ -126,7 +126,7 @@ pub fn File.paths(f: File) -> Vec<str> fails { Error } {
 
 priv fn links_at(d: [u8], group: u64) -> Vec<Link> fails { Error } {
     let out: Vec<Link> = []
-    if kind_at(d, group)? != .Group { fail Error.NotFound }
+    if kind_at(d, group)? != .Group { fail .NotFound }
     let used: u64 = 0
     for m in messages(d, group)? {
         if m.kind == SYMBOL_TABLE {
@@ -137,7 +137,7 @@ priv fn links_at(d: [u8], group: u64) -> Vec<Link> fails { Error } {
             dense_links(d, m.at, .None, mut used, mut out)?
         }
     }
-    out.sort_by { (a: Link, b: Link) -> Ordering => a.name.cmp(b.name) }
+    out.sort_by { a, b => a.name.cmp(b.name) }
     out
 }
 
@@ -155,7 +155,7 @@ priv fn find_link(d: [u8], group: u64, name: str) -> Target fails { Error } {
         }
         if !out.is_empty() { return out[0].target.clone() }
     }
-    fail Error.NotFound
+    fail .NotFound
 }
 
 /// Names are UTF-8 or ASCII. Anything else is shown with replacement characters.
@@ -165,11 +165,14 @@ priv fn name_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
 /// it must fit in its `size` bytes.
 priv fn read_link(d: [u8], start: u64, size: u64, want: Option<[u8]>, mut out: Vec<Link>) fails { Error } {
     let m = d[0..start + size]
-    if uint(m, start, 1)? != 1 { fail Error.Corrupt { at: start } }
+    if uint(m, start, 1)? != 1 { fail .Corrupt(start) }
     let flags = uint(m, start + 1, 1)?
     let at = start + 2
     let kind: u64 = 0
-    if flags & 8 != 0 { kind = uint(m, at, 1)?; at += 1 }
+    if flags & 8 != 0 {
+        kind = uint(m, at, 1)?
+        at += 1
+    }
     if flags & 4 != 0 { at += 8 }
     if flags & 16 != 0 { at += 1 }
     let width = 1u64 << (flags & 3)
@@ -180,18 +183,18 @@ priv fn read_link(d: [u8], start: u64, size: u64, want: Option<[u8]>, mut out: V
     if want is .Some(w) && w != name { return }
     let target: Target = if kind == 0 {
         let _ = span(m, at, 8)?
-        .Object { at: address(d, at)? }
+        .Object(address(d, at)?)
     } else {
         let body = span(m, at + 2, uint(m, at, 2)?)?
         if kind == 1 {
-            .Soft { path: name_of(until_nul(body)) }
+            .Soft(name_of(until_nul(body)))
         } else if kind == 64 {
-            if body.is_empty() { fail Error.Corrupt { at } }
+            if body.is_empty() { fail .Corrupt(at) }
             let file = until_nul(body[1..])
-            if file.len() + 2 > body.len() { fail Error.Corrupt { at } }
+            if file.len() + 2 > body.len() { fail .Corrupt(at) }
             .External { file: name_of(file), path: name_of(until_nul(body[file.len() + 2..])) }
         } else {
-            .Other { kind }
+            .Other(kind)
         }
     }
     out.push(Link { name: name_of(name), target })
@@ -215,35 +218,35 @@ priv fn symbols(d: [u8], message: u64, want: Option<[u8]>, mut used: u64, mut ou
             for i in 0..uint(d, at + 6, 2)? {
                 let entry = at + 8 + 40 * i
                 let offset = uint(d, entry, 8)?
-                if offset >= names.len() { fail Error.Corrupt { at: entry } }
+                if offset >= names.len() { fail .Corrupt(entry) }
                 let name = until_nul(names[offset..])
                 used += 40 + name.len()
-                if used > 4 * d.len() { fail Error.Corrupt { at: tree } }
+                if used > 4 * d.len() { fail .Corrupt(tree) }
                 if want is .Some(w) && w != name { continue }
                 let target: Target = if uint(d, entry + 16, 4)? == 2 {
                     let to = uint(d, entry + 24, 4)?
-                    if to >= names.len() { fail Error.Corrupt { at: entry } }
+                    if to >= names.len() { fail .Corrupt(entry) }
                     let to = until_nul(names[to..])
                     used += to.len()
-                    .Soft { path: name_of(to) }
+                    .Soft(name_of(to))
                 } else {
-                    .Object { at: address(d, entry + 8)? }
+                    .Object(address(d, entry + 8)?)
                 }
                 out.push(Link { name: name_of(name), target })
             }
             continue
         }
         expect(d, at, b"TREE")?
-        if uint(d, at + 4, 1)? != 0 { fail Error.Corrupt { at } }
+        if uint(d, at + 4, 1)? != 0 { fail .Corrupt(at) }
         let count = uint(d, at + 6, 2)?
         used += 24
         for i in 0..count {
             used += 16
-            if used > 4 * d.len() { fail Error.Corrupt { at: tree } }
+            if used > 4 * d.len() { fail .Corrupt(tree) }
             if want is .Some(w) {
                 // The names under child `i` are above key `i` and up to key `i + 1`.
                 let (low, high) = (uint(d, at + 24 + 16 * i, 8)?, uint(d, at + 40 + 16 * i, 8)?)
-                if low >= names.len() || high >= names.len() { fail Error.Corrupt { at } }
+                if low >= names.len() || high >= names.len() { fail .Corrupt(at) }
                 used += until_nul(names[low..]).len() + until_nul(names[high..]).len()
                 let below = std.bytes.cmp(w, until_nul(names[low..])) != .Greater && !until_nul(names[low..]).is_empty()
                 if below || std.bytes.cmp(w, until_nul(names[high..])) == .Greater { continue }
@@ -256,19 +259,19 @@ priv fn symbols(d: [u8], message: u64, want: Option<[u8]>, mut used: u64, mut ou
 /// Reads a group with many links in the newer format: a B-tree of name hashes, pointing to link
 /// messages in a fractal heap.
 priv fn dense_links(d: [u8], message: u64, want: Option<[u8]>, mut used: u64, mut out: Vec<Link>) fails { Error } {
-    let at = message + 2 + (if uint(d, message + 1, 1)? & 1 == 1 { 8u64 } else { 0u64 })
+    let at = message + 2 + (if uint(d, message + 1, 1)? & 1 == 1 { 8 } else { 0 })
     let .Some(heap) = maybe_address(d, at)? else { return }
     let h = open_heap(d, heap)?
     let tree = address(d, at + 8)?
     let hash: Option<u64> = if want is .Some(w) { .Some(lookup3(w).to_u64()) } else { .None }
     let found = records(d, tree, 5, hash)?
-    if found.size != 4 + h.id_size { fail Error.Corrupt { at: tree } }
+    if found.size != 4 + h.id_size { fail .Corrupt(tree) }
     for r in found.at {
         let (place, size) = heap_object(d, mut h, r + 4)?
         // Different links are in different places.
         let _ = span(d, place, size)?
         used += size
-        if used > d.len() { fail Error.Corrupt { at: heap } }
+        if used > d.len() { fail .Corrupt(heap) }
         read_link(d, place, size, want, mut out)?
     }
 }

@@ -1,3 +1,6 @@
+// Kernel: join_bits turns 8 planes of bits into bytes with SIMD, transposing 32 8x8 bit matrices at once.
+// Reference: hdf5/bitshuffle_tests.blood#join_bits_one_by_one
+// Test: hdf5/bitshuffle_tests.blood#join_bits gives what joining bit by bit gives, at every number of SIMD steps and leftovers
 /// Bitshuffle, HDF5 filter 32008, which stores the lowest bits of all values together, then the
 /// next bits, and so on.
 ///
@@ -8,7 +11,7 @@
 namespace hdf5
 
 priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8> fails { Error } {
-    if params.len() < 3 || params[2] == 0 || params[2] > 1 << 20 { fail Error.Corrupt { at } }
+    if params.len() < 3 || params[2] == 0 || params[2] > 1 << 20 { fail .Corrupt(at) }
     let width = params[2]
     let method: u64 = if params.len() > 4 { params[4] } else { 0 }
     let (total, block, next) = if method == 0 {
@@ -18,9 +21,9 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
     } else if method == 2 || method == 3 {
         (big(d, 0, 8)?, big(d, 8, 4)? / width, 12u64)
     } else {
-        fail Error.Unsupported { feature: .Filter { id: BITSHUFFLE } }
+        fail .Unsupported(.Filter(BITSHUFFLE))
     }
-    if total > limit || total % width != 0 || block == 0 || block % 8 != 0 { fail Error.Corrupt { at } }
+    if total > limit || total % width != 0 || block == 0 || block % 8 != 0 { fail .Corrupt(at) }
     let n = total / width
     let out: Vec<u8> = Vec.filled(total, 0)
     // Values up to the last multiple of 8 are in planes, even when they don't fill a block.
@@ -33,21 +36,21 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
         let size = count * width
         let to = done * width
         if method == 0 {
-            unshuffle_bits(span(d, next, size)?, width, mut bytes.items.slice_mut(0, size), mut out[to..to + size])
+            unshuffle_bits(span(d, next, size)?, width, mut bytes[0..size], mut out[to..to + size])
             next += size
         } else {
             let packed = span(d, next + 4, big(d, next, 4)?)?
             next += 4 + packed.len()
             if method == 2 {
                 if planes.len() != size { planes = Vec.filled(size, 0) }
-                let got = lz4.decompress_block_slice(packed, mut planes.items.slice_mut(0, size)) catch { _ => fail Error.Corrupt { at } }
-                if got != size { fail Error.Corrupt { at } }
+                let got = lz4.decompress_block_slice(packed, mut planes[0..size]) catch { _ => fail .Corrupt(at) }
+                if got != size { fail .Corrupt(at) }
             } else {
                 planes.clear()
-                let _ = std.compress.zstd.decompress_into(packed, size, mut planes) catch { _ => fail Error.Corrupt { at } }
-                if planes.len() != size { fail Error.Corrupt { at } }
+                let _ = std.compress.zstd.decompress_into(packed, size, mut planes) catch { _ => fail .Corrupt(at) }
+                if planes.len() != size { fail .Corrupt(at) }
             }
-            unshuffle_bits(planes, width, mut bytes.items.slice_mut(0, size), mut out[to..to + size])
+            unshuffle_bits(planes, width, mut bytes[0..size], mut out[to..to + size])
         }
         done += count
     }
@@ -132,7 +135,7 @@ priv fn join_bits(planes: [u8], mut out: [u8]) {
 
 @inline priv fn gather(planes: [u8], at: u64, stride: u64) -> u64 {
     let v: u64 = 0
-    for k in 0..8 { v = v | (planes[at + k * stride].to_u64() << (8 * k)) }
+    for k in 0..8 { v |= planes[at + k * stride].to_u64() << (8 * k) }
     v
 }
 
@@ -140,9 +143,9 @@ priv fn join_bits(planes: [u8], mut out: [u8]) {
 @inline priv fn transpose(v: u64) -> u64 {
     let x = v
     let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA
-    x = x ^ t ^ (t << 7)
+    x ^= t ^ (t << 7)
     t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC
-    x = x ^ t ^ (t << 14)
+    x ^= t ^ (t << 14)
     t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0
     x ^ t ^ (t << 28)
 }

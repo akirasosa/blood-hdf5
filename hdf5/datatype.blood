@@ -70,7 +70,7 @@ pub fn Datatype.size(t: Datatype) -> u64 {
     match t {
         .Int { size, .. } | .Float { size, .. } | .Text { size, .. } | .Compound { size, .. } | .Opaque { size, .. } | .Bitfield { size, .. } | .Reference { size, .. } | .Other { size, .. } => size,
         // A length, the address of a heap, and a number in it.
-        .VarText { .. } | .Sequence { .. } => 16,
+        .VarText | .Sequence => 16,
         .Enum { of, .. } => of.view().size(),
         .Array { of, dims } => {
             let n = of.view().size()
@@ -83,12 +83,9 @@ pub fn Datatype.size(t: Datatype) -> u64 {
 /// Whether elements have, or hold, values of variable length.
 pub fn Datatype.is_variable(t: Datatype) -> bool {
     match t {
-        .VarText { .. } | .Sequence { .. } => true,
+        .VarText | .Sequence => true,
         .Array { of, .. } => of.view().is_variable(),
-        .Compound { fields, .. } => {
-            for f in fields { if f.datatype.is_variable() { return true } }
-            false
-        }
+        .Compound { fields, .. } => fields.any { f => f.datatype.is_variable() },
         _ => false,
     }
 }
@@ -101,7 +98,7 @@ priv const MAX_SIZE: u64 = 0xffff_ffff
 
 priv fn read_datatype(d: [u8], at: u64) -> Datatype fails { Error } {
     let t = nested(d, at, 0)?.0
-    if !t.is_valid() { fail Error.Corrupt { at } }
+    if !t.is_valid() { fail .Corrupt(at) }
     t
 }
 
@@ -116,9 +113,9 @@ priv fn valid(t: Datatype, depth: u64) -> bool {
         .Float { size, format, .. } => size <= 8 && is_readable(format, size),
         .Bitfield { size, bits, .. } => size > 0 && size <= MAX_SIZE && bits_fit(bits, size) && bits.count > 0,
         .Text { size, .. } | .Opaque { size, .. } | .Reference { size, .. } | .Other { size, .. } => size > 0 && size <= MAX_SIZE,
-        .VarText { .. } => true,
-        .Sequence { of } => valid(of.view(), depth + 1),
-        .Enum { of, .. } => of.view() is .Int { .. } && valid(of.view(), depth + 1),
+        .VarText => true,
+        .Sequence(of) => valid(of.view(), depth + 1),
+        .Enum { of, .. } => of.view() is .Int && valid(of.view(), depth + 1),
         .Array { of, dims } => {
             if !valid(of.view(), depth + 1) || dims.is_empty() { return false }
             let n = of.view().size()
@@ -132,7 +129,7 @@ priv fn valid(t: Datatype, depth: u64) -> bool {
                 if !valid(f.datatype, depth + 1) || f.offset > size || f.datatype.size() > size - f.offset { return false }
                 ends.push((f.offset, f.offset + f.datatype.size()))
             }
-            ends.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+            ends.sort_by { a, b => a.0.cmp(b.0) }
             for i in 1..ends.len() { if ends[i].0 < ends[i - 1].1 { return false } }
             true
         }
@@ -149,17 +146,17 @@ priv fn bits_fit(b: Bits, size: u64) -> bool { b.offset <= 8 * size && b.count <
 
 /// Reads the type at `at`, and returns where it ends.
 priv fn nested(d: [u8], at: u64, depth: u64) -> (Datatype, u64) fails { Error } {
-    if depth > MAX_DEPTH { fail Error.Corrupt { at } }
+    if depth > MAX_DEPTH { fail .Corrupt(at) }
     let head = uint(d, at, 1)?
     let (class, version) = (head & 15, head >> 4)
     let bits = uint(d, at + 1, 3)?
     let size = uint(d, at + 4, 4)?
-    if size == 0 || version == 0 || version > 5 { fail Error.Corrupt { at } }
+    if size == 0 || version == 0 || version > 5 { fail .Corrupt(at) }
     let body = at + 8
     match class {
         0 => {
             let used = Bits { offset: uint(d, body, 2)?, count: uint(d, body + 2, 2)? }
-            if used.count == 0 || used.offset + used.count > 8 * size { fail Error.Corrupt { at } }
+            if used.count == 0 || used.offset + used.count > 8 * size { fail .Corrupt(at) }
             let t: Datatype = if size > 8 { .Other { size, class } } else { .Int { size, signed: bits & 8 != 0, big_endian: bits & 1 != 0, bits: used } }
             (t, body + 4)
         }
@@ -173,27 +170,27 @@ priv fn nested(d: [u8], at: u64, depth: u64) -> (Datatype, u64) fails { Error } 
             }
             // Bit 6 marks the byte order of VAX computers.
             let known = size <= 8 && bits & 64 == 0 && is_readable(format, size)
-            (if !known { Datatype.Other { size, class } } else { Datatype.Float { size, big_endian: bits & 1 != 0, format } }, body + 12)
+            (if !known { .Other { size, class } } else { .Float { size, big_endian: bits & 1 != 0, format } }, body + 12)
         }
         3 => {
-            let padding = match bits & 15 { 0 => Padding.NulTerminated, 1 => Padding.NulPadded, 2 => Padding.SpacePadded, _ => fail Error.Corrupt { at } }
-            (Datatype.Text { size, padding, utf8: (bits >> 4) & 15 == 1 }, body)
+            let padding = match bits & 15 { 0 => Padding.NulTerminated, 1 => Padding.NulPadded, 2 => Padding.SpacePadded, _ => fail .Corrupt(at) }
+            (.Text { size, padding, utf8: (bits >> 4) & 15 == 1 }, body)
         }
         4 => {
             let used = Bits { offset: uint(d, body, 2)?, count: uint(d, body + 2, 2)? }
-            if used.count == 0 || used.offset + used.count > 8 * size { fail Error.Corrupt { at } }
-            (Datatype.Bitfield { size, big_endian: bits & 1 != 0, bits: used }, body + 4)
+            if used.count == 0 || used.offset + used.count > 8 * size { fail .Corrupt(at) }
+            (.Bitfield { size, big_endian: bits & 1 != 0, bits: used }, body + 4)
         }
         5 => {
             let room = bits & 255
-            (Datatype.Opaque { size, tag: name_of(until_nul(span(d, body, room)?)) }, body + room)
+            (.Opaque { size, tag: name_of(until_nul(span(d, body, room)?)) }, body + room)
         }
         6 => compound(d, body, size, bits & 0xffff, version, depth)?,
-        7 => (Datatype.Reference { size, kind: bits & 15 }, body),
+        7 => (.Reference { size, kind: bits & 15 }, body),
         8 => {
             let (of, next) = nested(d, body, depth + 1)?
-            let .Int { signed, big_endian, .. } = of else { return (Datatype.Other { size, class }, next) }
-            if of.size() != size { fail Error.Corrupt { at } }
+            let .Int { signed, big_endian, .. } = of else { return (.Other { size, class }, next) }
+            if of.size() != size { fail .Corrupt(at) }
             let names: Vec<str> = []
             for _ in 0..bits & 0xffff {
                 let name = name_at(d, next)?
@@ -206,36 +203,36 @@ priv fn nested(d: [u8], at: u64, depth: u64) -> (Datatype, u64) fails { Error } 
                 members.push(Member { name: name.clone(), value: raw.to_i64() })
                 next += size
             }
-            (Datatype.Enum { of: Box.new(of), members }, next)
+            (.Enum { of: Box.new(of), members }, next)
         }
         9 => {
-            if size != 16 { fail Error.Corrupt { at } }
+            if size != 16 { fail .Corrupt(at) }
             let (of, next) = nested(d, body, depth + 1)?
-            if bits & 15 == 1 { (Datatype.VarText { utf8: (bits >> 8) & 15 == 1 }, next) } else { (Datatype.Sequence { of: Box.new(of) }, next) }
+            if bits & 15 == 1 { (.VarText((bits >> 8) & 15 == 1), next) } else { (.Sequence(Box.new(of)), next) }
         }
         10 => {
             let rank = uint(d, body, 1)?
-            let first = body + (if version < 3 { 4u64 } else { 1u64 })
+            let first = body + (if version < 3 { 4 } else { 1 })
             let dims: Vec<u64> = []
             for i in 0..rank { dims.push(uint(d, first + 4 * i, 4)?) }
-            if dims.contains(0) { fail Error.Corrupt { at } }
+            if dims.contains(0) { fail .Corrupt(at) }
             // Older versions also stored an order for the dimensions, which was never used.
-            let (of, next) = nested(d, first + rank * (if version < 3 { 8u64 } else { 4u64 }), depth + 1)?
-            if times(product(dims)?, of.size())? != size { fail Error.Corrupt { at } }
-            (Datatype.Array { of: Box.new(of), dims }, next)
+            let (of, next) = nested(d, first + rank * (if version < 3 { 8 } else { 4 }), depth + 1)?
+            if times(product(dims)?, of.size())? != size { fail .Corrupt(at) }
+            (.Array { of: Box.new(of), dims }, next)
         }
         11 => {
             // A complex number, given the fields that h5py uses for one.
             let (of, next) = nested(d, body, depth + 1)?
             // A complex number of anything else would double the type at each level.
-            if !(of is .Float { .. } || of is .Other { class: 1, .. }) || 2 * of.size() != size { fail Error.Corrupt { at } }
+            if !(of is .Float || of is .Other { class: 1, .. }) || 2 * of.size() != size { fail .Corrupt(at) }
             let half = of.size()
-            (Datatype.Compound { size, fields: [Field { name: "r", offset: 0, datatype: of.clone() }, Field { name: "i", offset: half, datatype: of }] }, next)
+            (.Compound { size, fields: [Field { name: "r", offset: 0, datatype: of.clone() }, Field { name: "i", offset: half, datatype: of }] }, next)
         }
         // Times, whose meaning the specification leaves open.
-        2 => (Datatype.Other { size, class }, body + 2),
+        2 => (.Other { size, class }, body + 2),
         // The length of an unknown class's description isn't known either.
-        _ => (Datatype.Other { size, class }, body),
+        _ => (.Other { size, class }, body),
     }
 }
 
@@ -246,26 +243,26 @@ priv fn compound(d: [u8], body: u64, size: u64, count: u64, version: u64, depth:
         let start = at
         let name = name_at(d, at)?
         at += if version < 3 { pad8(name.len() + 1) } else { name.len() + 1 }
-        let width = if version < 3 { 4u64 } else { width_for(size) }
+        let width = if version < 3 { 4 } else { width_for(size) }
         let offset = uint(d, at, width)?
         at += width
         // The first version could make any field an array.
         let dims: Vec<u64> = []
         if version == 1 {
             for i in 0..uint(d, at, 1)? {
-                if i == 4 { fail Error.Corrupt { at } }
+                if i == 4 { fail .Corrupt(at) }
                 dims.push(uint(d, at + 12 + 4 * i, 4)?)
             }
-            if dims.contains(0) { fail Error.Corrupt { at } }
+            if dims.contains(0) { fail .Corrupt(at) }
             at += 28
         }
         let (of, next) = nested(d, at, depth + 1)?
         at = next
         let room = times(product(dims)?, of.size())?
-        if offset > size || room > size - offset { fail Error.Corrupt { at: start } }
+        if offset > size || room > size - offset { fail .Corrupt(start) }
         fields.push(Field { name: name_of(name), offset, datatype: if dims.is_empty() { of } else { .Array { of: Box.new(of), dims } } })
     }
-    (Datatype.Compound { size, fields }, at)
+    (.Compound { size, fields }, at)
 }
 
 /// Reads the bits of an integer, extending the sign to 64 bits if it has one. `d` holds at least
@@ -282,7 +279,7 @@ priv fn compound(d: [u8], body: u64, size: u64, count: u64, version: u64, depth:
     if big_endian {
         for i in 0..size { v = (v << 8) | d[i].to_u64() }
     } else {
-        for i in 0..size { v = v | (d[i].to_u64() << (8 * i)) }
+        for i in 0..size { v |= d[i].to_u64() << (8 * i) }
     }
     v
 }
@@ -301,7 +298,7 @@ priv fn real(v: u64, f: FloatFormat) -> f64 {
         // Without an implied bit, the mantissa is a plain fraction below 1.
         let fraction = mantissa.to_f64() / (1u64 << f.mantissa.count).to_f64()
         let subnormal = !f.implied || exponent == 0
-        let power = exponent.to_i64() - f.bias.to_i64() + (if f.implied && exponent == 0 { 1i64 } else { 0i64 })
+        let power = exponent.to_i64() - f.bias.to_i64() + (if f.implied && exponent == 0 { 1 } else { 0 })
         (if subnormal { fraction } else { 1.0 + fraction }) * std.f64.pow(2.0, power.to_f64())
     }
     if (v >> f.sign) & 1 == 1 { -size } else { size }
