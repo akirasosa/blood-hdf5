@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import h5py
 import hdf5plugin  # noqa: F401 (importing it registers its filters)
 import numpy as np
-from h5py import h5s, h5t
+from h5py import h5l, h5o, h5s, h5t  # ty: ignore[missing-module-member] (compiled, without types)
 
 MAX_BYTES = 1 << 28
 
@@ -133,7 +133,7 @@ def expected(file):
         while todo:
             prefix, item = todo.pop()
             path = prefix or "/"
-            address = h5py.h5o.get_info(item).addr
+            address = h5o.get_info(item).addr
             if address in seen:
                 continue
             seen.add(address)
@@ -147,9 +147,9 @@ def expected(file):
             for name in sorted(item, reverse=True):
                 kind = item.links.get_info(name).type
                 out["link", path, as_text(name) + link_target(item, name, kind)] = ""
-                if kind == h5py.h5l.TYPE_HARD:
+                if kind == h5l.TYPE_HARD:
                     try:
-                        child = h5py.h5o.open(item, name)
+                        child = h5o.open(item, name)
                     except Exception:  # A damaged object. The link to it was compared.
                         continue
                     todo.append((f"{prefix}/{as_text(name)}", child))
@@ -157,11 +157,11 @@ def expected(file):
 
 
 def link_target(group, name, kind):
-    if kind == h5py.h5l.TYPE_HARD:
+    if kind == h5l.TYPE_HARD:
         return ""
-    if kind == h5py.h5l.TYPE_SOFT:
+    if kind == h5l.TYPE_SOFT:
         return f" -> {as_text(group.links.get_val(name))}"
-    if kind == h5py.h5l.TYPE_EXTERNAL:
+    if kind == h5l.TYPE_EXTERNAL:
         file, path = group.links.get_val(name)
         return f" -> {as_text(file)}:{as_text(path)}"
     return f" -> link of kind {kind}"
@@ -169,7 +169,7 @@ def link_target(group, name, kind):
 
 def actual(tool, file):
     """What this package finds, in the same form, and its errors by path."""
-    p = subprocess.run([tool, "digest", file], capture_output=True, timeout=120)
+    p = subprocess.run([tool, "digest", file], check=False, capture_output=True, timeout=120)
     if p.returncode not in (0, 1):
         raise RuntimeError(f"h5 crashed on {file}: {p.stderr.decode(errors='replace')}")
     if p.returncode:

@@ -18,7 +18,7 @@ import tempfile
 import h5py
 import numpy as np
 from compare import expected
-from h5py import h5t
+from h5py import h5o, h5t  # ty: ignore[missing-module-member] (compiled, without types)
 
 # Datasets that would be larger than this, in bytes, aren't made larger.
 MAX_GROWN = 1 << 22
@@ -33,7 +33,7 @@ def details(file):
             item = f[name]
         except Exception:  # h5py can't open objects of some types.
             return
-        out[name, "links"] = h5py.h5o.get_info(item.id).rc
+        out[name, "links"] = h5o.get_info(item.id).rc
         for a in item.attrs:
             try:
                 attribute = h5py.h5a.open(item.id, a.encode("utf-8", "surrogateescape"))
@@ -114,7 +114,7 @@ def wrongly_filled(file):
             if item.dtype.hasobject:
                 return
             item[()]
-        except (OSError, TypeError):
+        except OSError, TypeError:
             return  # h5py can't read this type.
         old = item.shape
         new = [
@@ -209,7 +209,7 @@ def main():
             with tempfile.TemporaryDirectory() as folder:
                 copy = os.path.join(folder, name)
                 command = [tool, "repack", file, copy, *level]
-                p = subprocess.run(command, capture_output=True, timeout=120)
+                p = subprocess.run(command, check=False, capture_output=True, timeout=120)
                 if p.returncode not in (0, 1):
                     raise RuntimeError(f"h5 crashed on {file}: {p.stderr.decode(errors='replace')}")
                 if not os.path.exists(copy):

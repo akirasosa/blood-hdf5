@@ -69,7 +69,7 @@ def damage(rng, data, places):
 
 def run(command):
     try:
-        p = subprocess.run(command, capture_output=True, timeout=TIMEOUT)
+        p = subprocess.run(command, check=False, capture_output=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return "hang", ""
     # A file can claim to hold more than fits in memory. HDF5 itself tries to read it too.
