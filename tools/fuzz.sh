@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
-git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$copy"
+git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C "$copy"
 cd "$copy"
 # "-i.bak" is the spelling that both GNU and macOS take.
 sed -i.bak 's/if uint(d, at + size, 4)? != lookup3(body).to_u64()/if uint(d, at + size, 4)? == 1 \&\& lookup3(body) == 2/' hdf5/checksum.blood
