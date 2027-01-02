@@ -39,9 +39,9 @@ fn write_example() needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
 }
 ```
 
-The whole file is built in memory. `Storage` also sets the chunk shape, checksums, the fill value and
-how far a dataset can grow. `Writer.write_array` writes values of any type, including those read from
-another file.
+The whole file is built in memory. `Storage` also sets LZF, LZ4, Zstandard or Bitshuffle, the chunk
+shape, checksums, the fill value and how far a dataset can grow. `Writer.write_array` writes values of
+any type, including those read from another file.
 
 ## What works
 
@@ -53,12 +53,15 @@ another file.
 | Larger numbers, such as `long double` | as bytes | no |
 | Contiguous and chunked datasets, resizable or not | yes | yes |
 | gzip, shuffle, Fletcher-32 | yes | yes |
-| LZF, szip, N-bit, scale-offset, LZ4, Zstandard, Bitshuffle | yes | no |
+| LZF, LZ4, Zstandard, Bitshuffle | yes | yes |
+| szip, N-bit, scale-offset | yes | no |
 | Virtual datasets | mostly (see below) | no |
 | Named datatypes | yes | no |
 | Object and region references | as bytes | no |
 
 It reads every version of the format up to HDF5 2.0, and writes files that HDF5 1.8 and later can read.
+LZF, LZ4, Zstandard and Bitshuffle aren't part of the HDF5 library: it needs their plugins, which
+`hdf5plugin` has for Python. h5py has LZF itself.
 
 It can't change an existing file. It also can't read:
 
@@ -125,6 +128,7 @@ blood build h5.main -o h5
 ./h5 list scan.h5
 ./h5 show scan.h5 /entry/images
 ./h5 repack scan.h5 smaller.h5 6
+./h5 repack scan.h5 faster.h5 bitshuffle-lz4
 ```
 
 `examples/spots` finds diffraction spots in detector images. On the one dataset it was compared on, it

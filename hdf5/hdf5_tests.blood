@@ -41,6 +41,48 @@ test "a chunked dataset comes back whole and in parts" {
     }
 }
 
+test "every kind of compression comes back, with values that shrink and values that don't" {
+    let state: u64 = 1
+    let noise: Vec<u32> = []
+    for _ in 0..1003 {
+        state = (state * 48271) % 2147483647
+        noise.push(state.to_u32())
+    }
+    let even = [(i / 9).to_u32() for i in 0u64..1003]
+    for kind in [Compression.Lzf, .Lz4, .Zstd, .Bitshuffle, .BitshuffleLz4, .BitshuffleZstd] {
+        for others in [false, true] {
+            let storage = Storage { chunk: [130], shuffle: others, fletcher32: others, compression: .Some(kind) }
+            let w = Writer.new()
+            w.write_with<u32>("/noise", [1003], noise, storage)?
+            w.write_with<u32>("/even", [1003], even, storage)?
+            let bytes = w.finish()?
+            let f = File.parse(bytes)?
+            assert f.read(f.dataset("/noise")?)?.values<u32>()? == noise
+            assert f.read(f.dataset("/even")?)?.values<u32>()? == even
+        }
+    }
+}
+
+test "every compression has the filter parameters that h5py and hdf5plugin write" {
+    let values = [(i * 7919 % 30011).to_u32() for i in 0..37]
+    for c in [Compression.Lzf, Compression.Lz4, Compression.Zstd, Compression.Bitshuffle, Compression.BitshuffleLz4, Compression.BitshuffleZstd] {
+        let w = Writer.new()
+        w.write_with<u32>("/x", [37], values, Storage { chunk: [5], compression: .Some(c) })?
+        let f = File.parse(w.finish()?)?
+        let ds = f.dataset("/x")?
+        let (id, params): (u64, Vec<u64>) = match c {
+            .Lzf => (LZF, [4, 261, 20]),
+            .Lz4 => (LZ4, [0]),
+            .Zstd => (ZSTD, [3]),
+            .Bitshuffle => (BITSHUFFLE, [0, 4, 4, 0, 0]),
+            .BitshuffleLz4 => (BITSHUFFLE, [0, 4, 4, 0, 2]),
+            .BitshuffleZstd => (BITSHUFFLE, [0, 4, 4, 0, 3, 3]),
+        }
+        assert ds.filters.len() == 1
+        assert ds.filters[0].id == id && ds.filters[0].params == params
+    }
+}
+
 test "the unused part of a chunk holds the fill value, for when the dataset grows" {
     let w = Writer.new()
     w.write_with<u8>("/x", [5], [1, 2, 3, 4, 5], Storage { chunk: [4], max_dims: [std.u64.MAX], fill: [9] })?
@@ -103,6 +145,8 @@ test "what can't be written is refused, and leaves the file as it was" {
     // The values that came before the one that failed aren't stored either.
     let long: Vec<u8> = Vec.filled(1 << 20, 'a')
     let text = Array.from_texts([1], [std.bytes.to_str(long)?])?
+    let both = try w.write_with<u8>("/z", [2], [1, 2], Storage { gzip: .Some(1), compression: .Some(.Lzf) })
+    assert both is .Err(.Invalid)
     let empty = try w.write_array("/z", text, Storage { chunk: [0] })
     assert empty == .Err(.Invalid)
     let missing = try w.attribute_array("/z", "a", text)

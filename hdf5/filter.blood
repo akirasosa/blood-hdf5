@@ -186,6 +186,82 @@ priv fn unpack_lz4(d: [u8], limit: u64, at: u64) -> Vec<u8> fails { Error } {
     out
 }
 
+/// Packs a chunk with LZF, or gives up when that wouldn't make it smaller. See [[unpack_lzf]].
+priv fn pack_lzf(d: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    // Where three bytes were last seen, plus one, by their hash.
+    let seen: Vec<u32> = Vec.filled(1 << 14, 0)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 2 < d.len() {
+        let slot = lzf_slot(d, i)
+        let before = seen[slot].to_u64()
+        seen[slot] = (i + 1).to_u32()
+        if before == 0 || i + 1 - before > LZF_BACK || d[before - 1..before + 2] != d[i..i + 3] {
+            i += 1
+            continue
+        }
+        let from = before - 1
+        let most = std.num.min(d.len() - i, LZF_COPY)
+        let n: u64 = 3
+        while n < most && d[from + n] == d[i + n] { n += 1 }
+        put_literals(mut out, d[start..i])
+        let back = i - from - 1
+        if n < 9 {
+            out.push((((n - 2) << 5) | (back >> 8)).to_u8())
+        } else {
+            out.push(((7 << 5) | (back >> 8)).to_u8())
+            out.push((n - 9).to_u8())
+        }
+        out.push((back & 0xff).to_u8())
+        if out.len() >= d.len() { return .None }
+        for j in i + 1..std.num.min(i + n, d.len() - 2) { seen[lzf_slot(d, j)] = (j + 1).to_u32() }
+        i += n
+        start = i
+    }
+    put_literals(mut out, d[start..])
+    if out.len() < d.len() { .Some(out) } else { .None }
+}
+
+/// The furthest back that LZF can copy from, and the most bytes it can copy at once.
+priv const LZF_BACK: u64 = 8192
+priv const LZF_COPY: u64 = 264
+
+priv fn lzf_slot(d: [u8], at: u64) -> u64 {
+    let v = (d[at].to_u64() << 16) | (d[at + 1].to_u64() << 8) | d[at + 2].to_u64()
+    ((v * 0x9e37_79b1) >> 18) & 0x3fff
+}
+
+/// Adds bytes as runs of at most 32, each after its length less one.
+priv fn put_literals(mut out: Vec<u8>, d: [u8]) {
+    let i: u64 = 0
+    while i < d.len() {
+        let n = std.num.min(d.len() - i, 32)
+        out.push((n - 1).to_u8())
+        out.push_bytes(d[i..i + n])
+        i += n
+    }
+}
+
+/// Packs a chunk for filter 32004. See [[unpack_lz4]].
+priv fn pack_lz4(d: [u8]) -> Vec<u8> fails { Error } {
+    // The plugin's own block size.
+    let block = std.num.min(d.len(), 1 << 30)
+    let out: Vec<u8> = []
+    out.push_u64_be(d.len())
+    out.push_u32_be(block.to_u32())
+    let at: u64 = 0
+    while at < d.len() {
+        let values = d[at..std.num.min(at + block, d.len())]
+        let packed = lz4.compress_block(values) catch { _ => fail .TooLarge }
+        let stored = if packed.len() < values.len() { packed.view_of() } else { values }
+        out.push_u32_be(stored.len().to_u32())
+        out.push_bytes(stored)
+        at += values.len()
+    }
+    out
+}
+
 /// Reads an `n`-byte big-endian integer (`n <= 8`).
 priv fn big(d: [u8], at: u64, n: u64) -> u64 fails { Error } {
     if at > d.len() || n > d.len() - at { fail .Truncated }

@@ -2,7 +2,7 @@
 
 usage: compare_written.py [--strict] H5 FILE...
 
-H5 is the built `examples/h5` program. It copies each file twice, without and with compression.
+H5 is the built `examples/h5` program. It copies each file without compression and with each kind.
 h5py must find the same links, attributes, types and values in the copies, except for what H5 says
 that it left out. With `--strict`, it is also a failure if H5 can't copy a file. Needs what
 compare.py needs.
@@ -16,12 +16,16 @@ import sys
 import tempfile
 
 import h5py
+import hdf5plugin  # noqa: F401 (h5py reads the other filters once it is imported)
 import numpy as np
 from compare import expected
 from h5py import h5o, h5t  # ty: ignore[missing-module-member] (compiled, without types)
 
 # Datasets that would be larger than this, in bytes, aren't made larger.
 MAX_GROWN = 1 << 22
+
+# What the last argument of `h5 repack` can be: nothing, a gzip level or a name.
+HOW = ["", "4", "lzf", "lz4", "zstd", "bitshuffle", "bitshuffle-lz4", "bitshuffle-zstd"]
 
 
 def details(file):
@@ -205,10 +209,10 @@ def main():
         except Exception:  # Damaged files are part of HDF5's own tests.
             total["files h5py refuses"] += 1
             continue
-        for level in ([], ["4"]):
+        for how in HOW:
             with tempfile.TemporaryDirectory() as folder:
                 copy = os.path.join(folder, name)
-                command = [tool, "repack", file, copy, *level]
+                command = [tool, "repack", file, copy, *([how] if how else [])]
                 p = subprocess.run(command, check=False, capture_output=True, timeout=120)
                 if p.returncode not in (0, 1):
                     raise RuntimeError(f"h5 crashed on {file}: {p.stderr.decode(errors='replace')}")

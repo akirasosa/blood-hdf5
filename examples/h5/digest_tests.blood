@@ -13,7 +13,7 @@ test "every link, attribute and value is the same as in h5py" {
 
 test "a copy of a file has everything but what is reported as left out" {
     provide { std.sys.Host } {
-        let (copy, skipped) = repack("hdf5/fixtures/old.h5", .Some(4))?
+        let (copy, skipped) = repack("hdf5/fixtures/old.h5", hdf5.Storage { gzip: .Some(4), shuffle: true, fletcher32: true })?
         assert skipped == ["/named: named datatype", "/storage/fill_text: fill value", "/types/reference: Error.Mismatch", "/types/region: Error.Mismatch"]
         assert_same(lines_of(copy, "")?, [l.clone() for l in h5py_lines("old")? if !is_left_out(l)])
     }
@@ -63,7 +63,7 @@ test "crafted files end in errors, not crashes or endless loops" {
             let path = "$folder/$name.h5"
             let out = std.bytes.Bytes.new()
             try { digest(std.sys.Fs.read(path)?, folder, mut out)? } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
-            try { for line in repack(path, .None)?.1 { out.push_str("$line\n") } } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
+            try { for line in repack(path, hdf5.Storage {})?.1 { out.push_str("$line\n") } } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
             try { show(path, "/x", mut out)? } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
             try { image(path, "/x", 0, "/dev/null", 0)? } catch { std.sys.IoError { kind, .. } => out.push_str("$kind\n"), e => out.push_str("$e\n") }
             assert out.to_str()?.contains(want)

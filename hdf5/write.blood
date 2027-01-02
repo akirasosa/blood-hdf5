@@ -46,7 +46,14 @@ pub struct Storage {
     /// The bytes of one element, for values that are added later but never written. Empty means zero.
     /// `Array.from_values` can make them.
     pub fill: Vec<u8> = []
+    /// Compresses chunks in another way than gzip, which can't be used together with it. Programs that
+    /// use the HDF5 library need a plugin to read them, such as `hdf5plugin` for Python. h5py itself
+    /// reads LZF.
+    pub compression: Option<Compression> = .None
 }
+
+/// Compression that isn't part of the HDF5 library. `Bitshuffle` alone only reorders bits.
+@derive(Copy) pub enum Compression { Lzf, Lz4, Zstd, Bitshuffle, BitshuffleLz4, BitshuffleZstd }
 
 priv const SUPERBLOCK_SIZE: u64 = 48
 
@@ -280,7 +287,7 @@ priv fn Writer.add_dataset(mut w: Writer, path: str, datatype: Datatype, dims: [
     part.clear()
     put_datatype(mut part, datatype)?
     put_message(mut m, DATATYPE, 1, part)?
-    let filtered = storage.gzip.is_some() || storage.shuffle || storage.fletcher32
+    let filtered = storage.gzip.is_some() || storage.compression.is_some() || storage.shuffle || storage.fletcher32
     let chunked = filtered || grows || !storage.chunk.is_empty()
     // Zero where nothing was written, and written when space is allocated.
     part.clear()
@@ -305,8 +312,9 @@ priv fn Writer.add_dataset(mut w: Writer, path: str, datatype: Datatype, dims: [
         for i in 0..dims.len() { whole = times(whole, div_up(dims[i], chunk[i]))? }
         if whole > plus(times(bytes.len(), 2)?, 1 << 28)? { fail .TooLarge }
         if storage.gzip is .Some(level) && level > 9 { fail .Invalid }
+        if storage.gzip.is_some() && storage.compression.is_some() { fail .Invalid }
         if filtered {
-            put_filters(mut part, storage, size)
+            put_filters(mut part, storage, size, product(chunk)? * size)
             put_message(mut m, FILTERS, 1, part)?
             part.clear()
         }
@@ -366,16 +374,29 @@ priv fn pick_chunk(dims: [u64], max: [u64], size: u64) -> Vec<u64> {
     }
 }
 
-priv fn put_filters(mut out: Vec<u8>, storage: Storage, size: u64) {
+/// The filters of chunks of `raw` bytes, with the parameters that h5py and hdf5plugin give them.
+priv fn put_filters(mut out: Vec<u8>, storage: Storage, size: u64, raw: u64) {
     let filters: Vec<(u64, Vec<u64>)> = []
     if storage.shuffle { filters.push((SHUFFLE, [size])) }
     if storage.gzip is .Some(level) { filters.push((DEFLATE, [level.to_u64()])) }
+    if storage.compression is .Some(c) {
+        filters.push(match c {
+            .Lzf => (LZF, [4, 0x0105, raw]),
+            .Lz4 => (LZ4, [0]),
+            .Zstd => (ZSTD, [3]),
+            .Bitshuffle => (BITSHUFFLE, [0, 4, size, 0, 0]),
+            .BitshuffleLz4 => (BITSHUFFLE, [0, 4, size, 0, 2]),
+            .BitshuffleZstd => (BITSHUFFLE, [0, 4, size, 0, 3, 3]),
+        })
+    }
     if storage.fletcher32 { filters.push((FLETCHER32, [])) }
     out.push(2)
     out.push(filters.len().to_u8())
     for (id, params) in filters {
         out.push_u16_le(id.to_u16())
-        // Shuffle and gzip may be skipped where they don't help. A checksum may not.
+        // Filters that aren't HDF5's own can have a name, whose length comes here.
+        if id >= 256 { out.push_u16_le(0) }
+        // All but the checksum may be skipped where they don't help.
         out.push_u16_le(if id == FLETCHER32 { 0 } else { 1 })
         out.push_u16_le(params.len().to_u16())
         for p in params { out.push_u32_le(p.to_u32()) }
@@ -404,13 +425,24 @@ priv fn Writer.store_chunks(mut w: Writer, bytes: [u8], dims: [u64], chunk: [u64
             let next = std.compress.deflate.deflate_zlib_level(packed, level)
             packed = next
         }
+        let skipped: u64 = 0
+        if storage.compression is .Some(c) {
+            match c {
+                .Lzf => if pack_lzf(packed) is .Some(next) { packed = next } else { skipped = if storage.shuffle { 2 } else { 1 } },
+                .Lz4 => { packed = pack_lz4(packed)? }
+                .Zstd => { packed = std.compress.zstd.compress(packed) }
+                .Bitshuffle => { packed = pack_bitshuffle(packed, size, 0)? }
+                .BitshuffleLz4 => { packed = pack_bitshuffle(packed, size, 2)? }
+                .BitshuffleZstd => { packed = pack_bitshuffle(packed, size, 3)? }
+            }
+        }
         if storage.fletcher32 {
             let sum = fletcher32(packed)
             packed.push_u32_le(sum)
         }
         if packed.len() > 0xffff_ffff { fail .TooLarge }
         let at = w.append(packed)
-        entries.push(IndexEntry { origin, size: packed.len(), at })
+        entries.push(IndexEntry { origin, size: packed.len(), skipped, at })
         if !advance(mut place, counts) { break }
     }
     // Each level of the tree points to the nodes of the one below, until one node is enough.
@@ -433,7 +465,7 @@ priv fn Writer.store_chunks(mut w: Writer, bytes: [u8], dims: [u64], chunk: [u64
             w.out.push_u64_le(if i + 1 == nodes { UNDEFINED } else { start + node_size })
             for e in entries[from..to] {
                 w.out.push_u32_le(e.size.to_u32())
-                w.out.push_u32_le(0)
+                w.out.push_u32_le(e.skipped.to_u32())
                 for x in e.origin { w.out.push_u64_le(x) }
                 w.out.push_u64_le(0)
                 w.out.push_u64_le(e.at)
@@ -448,7 +480,7 @@ priv fn Writer.store_chunks(mut w: Writer, bytes: [u8], dims: [u64], chunk: [u64
                 w.out.push_u64_le(size)
             }
             pad_to(mut w.out, start + node_size)
-            above.push(IndexEntry { origin: entries[from].origin.clone(), size: entries[from].size, at: start })
+            above.push(IndexEntry { origin: entries[from].origin.clone(), size: entries[from].size, skipped: 0, at: start })
         }
         if nodes == 1 { return first }
         entries = above
@@ -456,7 +488,8 @@ priv fn Writer.store_chunks(mut w: Writer, bytes: [u8], dims: [u64], chunk: [u64
     }
 }
 
-priv struct IndexEntry { origin: Vec<u64>, size: u64, at: u64 }
+/// `skipped` has a bit for each filter that a chunk went without, the first filter in the lowest.
+priv struct IndexEntry { origin: Vec<u64>, size: u64, skipped: u64, at: u64 }
 
 /// Stores values of variable length in global heaps, and returns the references to them. `width` is
 /// the size of what their lengths count.
