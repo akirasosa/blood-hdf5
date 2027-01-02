@@ -15,9 +15,8 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
     let width = params[2]
     let method: u64 = if params.len() > 4 { params[4] } else { 0 }
     let (total, block, next) = if method == 0 {
-        // The block size bitshuffle picks when it is given none.
         let given: u64 = if params.len() > 3 { params[3] } else { 0 }
-        (d.len(), if given == 0 { std.num.max(8192 / width / 8 * 8, 128) } else { given }, 0u64)
+        (d.len(), if given == 0 { usual_block(width) } else { given }, 0u64)
     } else if method == 2 || method == 3 {
         (big(d, 0, 8)?, big(d, 8, 4)? / width, 12u64)
     } else {
@@ -56,6 +55,54 @@ priv fn unpack_bitshuffle(d: [u8], params: [u64], limit: u64, at: u64) -> Vec<u8
     }
     let rest = span(d, next, total - whole * width)?
     let _ = std.slice.copy_bytes(mut out[whole * width..total], rest)
+    out
+}
+
+/// The number of values in a block that bitshuffle picks when it is given none.
+priv fn usual_block(width: u64) -> u64 requires width > 0 { std.num.max(8192 / width / 8 * 8, 128) }
+
+/// Packs a chunk of values of `width` bytes, with the numbers of `params[4]` for the methods: 0 only
+/// reorders bits, 2 compresses with LZ4 and 3 with Zstandard.
+priv fn pack_bitshuffle(d: [u8], width: u64, method: u64) -> Vec<u8> fails { Error } {
+    // Larger values can't be read back.
+    if width > 1 << 20 { fail .TooLarge }
+    if width == 0 || d.len() % width != 0 { fail .Invalid }
+    let block = usual_block(width)
+    let out: Vec<u8> = []
+    if method != 0 {
+        out.push_u64_be(d.len())
+        out.push_u32_be((block * width).to_u32())
+    }
+    let whole = d.len() / width / 8 * 8
+    let done: u64 = 0
+    while done < whole {
+        let count = std.num.min(block, whole - done)
+        let planes = shuffle_bits(d[done * width..(done + count) * width], width)
+        if method == 0 {
+            out.push_bytes(planes)
+        } else {
+            let packed = if method == 2 { lz4.compress_block(planes) catch { _ => fail .TooLarge } } else { std.compress.zstd.compress(planes) }
+            out.push_u32_be(packed.len().to_u32())
+            out.push_bytes(packed)
+        }
+        done += count
+    }
+    out.push_bytes(d[whole * width..])
+    out
+}
+
+/// Turns values into bit planes, which [[unshuffle_bits]] undoes. Their number is a multiple of 8.
+priv fn shuffle_bits(d: [u8], width: u64) -> Vec<u8> {
+    let bytes = shuffle(d, width)
+    let n = d.len() / width
+    let stride = n / 8
+    let out: Vec<u8> = Vec.filled(d.len(), 0)
+    for b in 0..width {
+        for j in 0..stride {
+            let planes = transpose(std.bytes.load_u64_le(bytes, b * n + 8 * j))
+            for k in 0..8 { out[b * n + k * stride + j] = ((planes >> (8 * k)) & 0xff).to_u8() }
+        }
+    }
     out
 }
 

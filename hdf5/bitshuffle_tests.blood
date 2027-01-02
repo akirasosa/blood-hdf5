@@ -19,3 +19,25 @@ test "join_bits gives what joining bit by bit gives, at every number of SIMD ste
         assert out == join_bits_one_by_one(planes)
     }
 }
+
+test "packed bits give back the values, for every number of values and size" {
+    for width in [1u64, 2, 3, 8, 1100] {
+        for n in [1u64, 7, 8, 9, 136, 1031] {
+            let d = [(i * i * 31 + i / 5).to_u8() for i in 0..n * width]
+            for method in [0u64, 2, 3] { assert unpack_bitshuffle(pack_bitshuffle(d, width, method)?, [0, 4, width, 0, method], d.len(), 0)? == d }
+        }
+    }
+}
+
+test "shuffle_bits is undone by joining bit by bit" {
+    let d = [(i * i * 31 + i * 7).to_u8() for i in 0u64..96]
+    assert join_bits_one_by_one(shuffle_bits(d, 1)) == d
+}
+
+test "pack_bitshuffle without compression stores the same bytes as hdf5plugin" {
+    let d = std.enc.hex_decode_vec("04030201080604020c090603100c0804140f0a0518120c061c150e0720181008241b1209")?
+    let expected = std.enc.hex_decode_vec("000055667880000055335a9ce000000000556678800000005566788000000000241b1209")?
+    assert pack_bitshuffle(d, 4, 0)? == expected
+    let one = std.enc.hex_decode_vec("04030201")?
+    assert pack_bitshuffle(one, 4, 0)? == one
+}

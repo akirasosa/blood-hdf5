@@ -1,0 +1,26 @@
+/// What the packers make, against the readers of the same formats.
+namespace hdf5
+
+test "LZF gives back copies of every length, from as far as it can reach" {
+    for (gap, n) in [(0u64, 3u64), (0, 8), (0, 9), (0, 264), (0, 265), (0, 1000), (8189, 50), (8190, 50), (8500, 50)] {
+        // A mark, bytes that differ from it, and the mark again.
+        let d: Vec<u8> = [255, 254, 253]
+        for i in 0..gap { d.push((i % 250).to_u8()) }
+        d.push_bytes([255, 254, 253])
+        for _ in 0..n { d.push(251) }
+        let .Some(packed) = pack_lzf(d) else {
+            assert n < 9
+            continue
+        }
+        assert packed.len() < d.len()
+        assert unpack_lzf(packed, d.len(), 0)? == d
+    }
+}
+
+test "LZF gives up when nothing repeats" {
+    for n in [0u64, 1, 2, 3, 200] { assert pack_lzf([i.to_u8() for i in 0..n]) is .None }
+}
+
+test "LZ4 stores a block as it is when it doesn't shrink" {
+    assert pack_lz4([1, 2, 3])? == [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 3, 1, 2, 3]
+}

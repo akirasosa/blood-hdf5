@@ -4,7 +4,8 @@ priv const USAGE: str = "usage: h5 list FILE [PATH]             list the objects
        h5 show FILE PATH               show an object's type, shape and attributes, and its first values
        h5 raw FILE PATH OUT            write a dataset's stored bytes to a file
        h5 image FILE PATH INDEX OUT    write one image of a stack to a file
-       h5 repack FILE OUT [LEVEL]      copy a file, compressing with gzip at LEVEL if it is given
+       h5 repack FILE OUT [HOW]        copy a file, compressing with gzip at level HOW (0 to 9), or with lzf, lz4, zstd,
+                                       bitshuffle, bitshuffle-lz4 or bitshuffle-zstd
        h5 digest FILE                  print a CRC-32 of every dataset and attribute"
 
 /// How many links into other files are followed in a row.
@@ -27,16 +28,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         } else if command == "image" && a.len() == 5 {
             image(a[1], a[2], std.num.parse_u64(a[3]) ?? std.u64.MAX, a[4], 0)?
         } else if command == "repack" && a.len() >= 3 && a.len() <= 4 {
-            let level: Option<u8> = .None
+            let how = hdf5.Storage {}
             if a.len() == 4 {
-                let n = std.num.parse_u64(a[3]) ?? 99
-                if n > 9 {
+                let .Some(given) = compression(a[3]) else {
                     std.sys.Stdio.eprintln(USAGE)
                     return 2
                 }
-                level = .Some(n.to_u8())
+                how = given
             }
-            let (copy, skipped) = repack(a[1], level)?
+            let (copy, skipped) = repack(a[1], how)?
             std.sys.Fs.write(a[2], copy)?
             for line in skipped { std.sys.Stdio.eprintln("h5: left out ${plain(line)}") }
             if !skipped.is_empty() { return 1 }
@@ -179,7 +179,7 @@ priv fn image(name: str, path: str, index: u64, to: str, hops: u64) needs { std.
 }
 
 /// Copies a file, and also returns what couldn't be copied.
-priv fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn repack(name: str, how: hdf5.Storage) -> (Vec<u8>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let bytes = std.sys.Fs.read(name)?
     let f = hdf5.File.parse(bytes)?
     let w = hdf5.Writer.new()
@@ -210,7 +210,7 @@ priv fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.
                                 w.group(path)?
                                 groups.push(path.clone())
                             }
-                            .Dataset => copy_dataset(f, name, path, level, mut w, mut skipped)?,
+                            .Dataset => copy_dataset(f, name, path, how, mut w, mut skipped)?,
                             .Datatype => {
                                 skipped.push("$path: named datatype")
                                 continue
@@ -226,13 +226,31 @@ priv fn repack(name: str, level: Option<u8>) -> (Vec<u8>, Vec<str>) needs { std.
     (w.finish()?, skipped)
 }
 
+/// The compression that the last argument of `h5 repack` asks for.
+priv fn compression(how: str) -> Option<hdf5.Storage> {
+    let named: hdf5.Compression = match how {
+        "lzf" => .Lzf,
+        "lz4" => .Lz4,
+        "zstd" => .Zstd,
+        "bitshuffle" => .Bitshuffle,
+        "bitshuffle-lz4" => .BitshuffleLz4,
+        "bitshuffle-zstd" => .BitshuffleZstd,
+        _ => {
+            let level = std.num.parse_u64(how) ?? 99
+            if level > 9 { return .None }
+            return .Some(hdf5.Storage { gzip: .Some(level.to_u8()), shuffle: true, fletcher32: true })
+        }
+    }
+    .Some(hdf5.Storage { compression: .Some(named) })
+}
+
 priv fn copy_attributes(f: hdf5.File, path: str, mut w: hdf5.Writer, mut skipped: Vec<str>) fails { hdf5.Error } {
     for a in f.attribute_names(path)? {
         try { w.attribute_array(path, a, f.attribute(path, a)?)? } catch { e => { skipped.push("$path@$a: $e") } }
     }
 }
 
-priv fn copy_dataset(f: hdf5.File, name: str, path: str, level: Option<u8>, mut w: hdf5.Writer, mut skipped: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
+priv fn copy_dataset(f: hdf5.File, name: str, path: str, how: hdf5.Storage, mut w: hdf5.Writer, mut skipped: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, hdf5.Error } {
     let ds = f.dataset(path)?
     let a = f.read_virtual(ds, folder(name))?
     let storage = hdf5.Storage {}
@@ -244,10 +262,11 @@ priv fn copy_dataset(f: hdf5.File, name: str, path: str, level: Option<u8>, mut 
     if !ds.fill.is_empty() {
         if a.datatype.is_variable() || ds.fill.len() != a.datatype.size() { skipped.push("$path: fill value") } else { storage.fill = ds.fill.clone() }
     }
-    if level.is_some() && !a.dims.is_empty() && !a.null {
-        storage.gzip = level
-        storage.shuffle = true
-        storage.fletcher32 = true
+    if !a.dims.is_empty() && !a.null {
+        storage.gzip = how.gzip
+        storage.shuffle = how.shuffle
+        storage.fletcher32 = how.fletcher32
+        storage.compression = how.compression
     }
     w.write_array(path, a, storage)?
 }
