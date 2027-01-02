@@ -1,0 +1,27 @@
+# The tools of this repository. mise.lock has their checksums, and uv.lock the packages of Python.
+[settings]
+lockfile = true
+
+[tools]
+python = "3.14.11"
+uv = "0.14.0"
+
+# The compiler, in the version workspace.blood pins. By its address, as mise has no entry for it.
+[tools."http:blood"]
+version = "0.0.30"
+
+[tools."http:blood".platforms]
+linux-x64 = { url = "https://github.com/anomalyco/blood/releases/download/v{{version}}/blood-{{version}}-linux-x86_64.tar.gz", checksum = "sha256:634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab" }
+macos-arm64 = { url = "https://github.com/anomalyco/blood/releases/download/v{{version}}/blood-{{version}}-macos-arm64.tar.gz", checksum = "sha256:302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed" }
+
+[env]
+# The Python above, and not one that uv would download.
+UV_PYTHON_PREFERENCE = "only-system"
+
+[tasks.check]
+description = "What every change passes: types, lint, tests and the comparison with h5py"
+run = "bash tools/check.sh"
+
+[tasks.fuzz]
+description = "Reads damaged files with the checksum tests switched off"
+run = "bash tools/fuzz.sh"

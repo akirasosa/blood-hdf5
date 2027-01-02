@@ -8,3 +8,5 @@
 *.obj
 __pycache__/
 /h5
+.venv/
+*.bak

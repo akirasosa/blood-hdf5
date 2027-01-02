@@ -1,0 +1,11 @@
+# Only the scripts in tools/ are in Python, and nothing of this is published.
+[project]
+name = "blood-hdf5-tools"
+version = "0"
+requires-python = "==3.14.*"
+
+[dependency-groups]
+dev = ["h5py==3.16.0", "hdf5plugin==7.1.0", "numpy==2.6.0"]
+
+[tool.uv]
+package = false
