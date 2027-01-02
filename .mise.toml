@@ -1,4 +1,8 @@
 # The tools of this repository. mise.lock has their checksums, and uv.lock the packages of Python.
+
+# An older mise rewrites the lock file in its own format.
+min_version = "2026.12.0"
+
 [settings]
 lockfile = true
 

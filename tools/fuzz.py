@@ -1,6 +1,6 @@
 """Damages HDF5 files and looks for crashes and hangs.
 
-usage: fuzz.py H5 FIRST LAST FILE...
+usage: fuzz.py H5 FIRST LAST FILE...   (`mise run fuzz` builds H5 as said below, and runs this)
 
 H5 is the built `examples/h5` program. Each number from FIRST up to LAST makes one damaged copy of a
 file, which H5 then has to read and to copy. Failing with a message is fine.
